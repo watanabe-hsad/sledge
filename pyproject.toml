@@ -5,7 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sledge"
 version = "1.0.0"
-description = "Symbolic execution and exploit synthesis for real x86-64 Mach-O binaries"
+description = "Symbolic execution and exploit synthesis for real x86-64 Mach-O and static ELF binaries"
+keywords = ["symbolic-execution", "concolic", "x86-64", "mach-o", "elf", "sat-solver", "exploit-development"]
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}

@@ -2,14 +2,16 @@
 
 [![tests](https://github.com/watanabe-hsad/sledge/actions/workflows/ci.yml/badge.svg)](https://github.com/watanabe-hsad/sledge/actions/workflows/ci.yml)
 
-**Symbolic execution and exploit synthesis for real x86-64 binaries — built from
-scratch.** Its own Mach-O loader, x86-64 decoder, CPU interpreter, bit-blaster
-and CDCL SAT solver. No capstone, no unicorn, no angr, no z3.
+**English** | [中文](README.zh-CN.md)
 
-You compile a vulnerable C program, point Sledge at it, and it hands back the
-exact input bytes that make the saved return address (or function pointer)
-point at `win`. Then it replays those bytes on the **actual CPU** and the binary
-prints its own flag.
+**Symbolic execution and exploit synthesis for real x86-64 binaries — Mach-O and
+static ELF, built from scratch.** Its own Mach-O/ELF loaders, x86-64 decoder,
+CPU interpreter, bit-blaster and CDCL SAT solver. No capstone, no unicorn, no
+angr, no z3.
+
+Point it at a compiled vulnerable program and it returns the exact bytes that
+take over the saved return address or a function pointer. Then it replays those
+bytes on the real CPU — the binary prints its own flag, or spawns a shell.
 
 ```
 $ python3 -m sledge run targets/bin/stack_smash --goal hijack:win
@@ -21,179 +23,180 @@ $ python3 -m sledge run targets/bin/stack_smash --goal hijack:win
     cost       : 65 states, 64 forks, 128 feasibility queries, 0 conflicts, 0.04s
 ```
 
-That is not a fuzzer, and it is not "the solver thinks this might work". The
-input is replayed by the same binary running natively on the x86-64 CPU; the
-flag in `stdout` was written by the target's own `write(2)` syscall.
+```
+$ python3 -m sledge run targets/linux/bin/getit_port --goal hijack:give_shell \
+      --engine concolic --input-size 64
+[+] PATH FOUND: control-flow hijack -> rip = 0x401000 (give_shell)
+    input      : 000000000000000000000000000000000000000000000000000000000000000000...
+    controlled : input bytes [40, 41, 42, 43, 44, 45, 46, 47]
+    verified   : yes -- concrete x86-64 run execve syscall reached
+    cost       : 1 states, 0 forks, 0 feasibility queries, 0 conflicts, 0.03s
+```
 
 ## Results
 
-| target | build | bug | goal | states | queries | conflicts | time | native proof |
-|---|---|---|---|---|---|---|---|---|
-| `stack_smash` | -O0 | unguarded stack copy | `hijack:win` | 65 | 128 | 0 | 0.04 s | `FLAG{x64_owned}` |
-| `stack_smash_O1` | -O1 | same bug, new frame layout | `hijack:win` | 85 | 86 | 29 | 0.15 s | `FLAG{x64_owned}` |
-| `dispatch` | -O0 | overflow into function pointer | `hijack:win` | 65 | 128 | 0 | 0.04 s | `FLAG{x64_dispatch}` |
-| `license` | -O0 | 32-bit hash check | `reach:win` | 2 | 2 | 0 | 0.006 s | `FLAG{x64_cracked}` |
+| target | format | bug | engine | goal | cost | native proof |
+|---|---|---|---|---|---|---|
+| `stack_smash` (-O0) | Mach-O | unguarded stack copy | fork | `hijack:win` | 65 states / 0.04 s | `FLAG{x64_owned}` |
+| `stack_smash_O1` | Mach-O | same bug, new frame | fork | `hijack:win` | 85 states / 0.15 s | `FLAG{x64_owned}` |
+| `dispatch` | Mach-O | overflow into function pointer | fork | `hijack:win` | 65 states / 0.04 s | `FLAG{x64_dispatch}` |
+| `license` | Mach-O | 32-bit hash check | fork | `reach:win` | 2 states / 0.006 s | `FLAG{x64_cracked}` |
+| `pointer_call` | ELF | call target read via symbolic address | **concolic** | `hijack:win` | 1 path / 0.004 s | `FLAG{symaddr}` |
+| `getit_port` | ELF | CSAW 2018 `get_it` (32-byte `gets`) | **concolic** | `hijack:give_shell` | 1 path / 0.03 s | shell → `PWNED` |
 
-Random search against the same binaries (`sledge fuzz`): 20,000 inputs per
-target, **0** goal hits. It trips over the stack overflow 12,213 times and never
-turns a crash into a controlled jump; Sledge lands a 64-bit address exactly.
+Random search (`sledge fuzz`) against the same binaries: 20,000 inputs per
+target, **0** goal hits. It crashes the stack overflow 12,213 times and never
+turns that into a controlled jump.
 
-## What makes it more than a demo
+## Symbolic addresses
 
-* **Real compiler output, not a toy ISA.** Targets are freestanding C compiled
-  by clang to x86-64 and linked statically. The decoder handles ModRM/SIB, REX,
-  RIP-relative addressing, the `0F` map, group opcodes, `setcc`/`cmovcc`,
-  `movzx/movsx/movsxd`, `imul`, and the compiler's multi-byte nops. Unknown
-  bytes raise an error with the address and raw encoding — nothing is guessed.
-* **Real proof.** The concrete interpreter is differentially tested against the
-  real CPU on random inputs (400/400 across four binaries: same stdout, same
-  exit codes, same crash/no-crash). The final exploit is additionally replayed
-  natively in the test suite.
-* **The offsets are discovered, not configured.** `controlled_offsets` is the
-  set of input bytes the symbolic RIP actually depends on. On the -O0 build it
-  is `[25..32]`; rebuild the same source at -O1 and the engine reports `[41,42]`
-  because it exploits a *partial* overwrite of the return address (see below).
-* **Solver and semantics are ours.** The engine runs on a 400-line CDCL SAT
-  solver and a Tseitin bit-blaster. Path conditions are passed as solver
-  assumptions, so learned clauses accelerate every subsequent path.
+The fork engine only executes paths whose memory addresses are concrete; a
+load like `*(void **)(payload + off)` with symbolic `off` aborts the path. That
+is the honest boundary of a bit-vector-only engine.
 
-## The -O1 story (why the offsets matter)
-
-At -O0 the vulnerable function lays out `char buf[16]` exactly 24 bytes below
-the saved return address, so eight input bytes control RIP.
-
-At -O1 clang reorders the frame: `buf` sits at `rbp-0x20`, the saved `rbx` at
-`rbp-8`, and a full overwrite would need 48 bytes. But the original return
-address is `0x100000372` and `win` is `0x1000002d0`: they share the high six
-bytes. Sledge finds the **two-byte** partial overwrite instead:
+Sledge adds a **concolic engine** for exactly this case. Execution still tracks
+64-bit bit-vectors, but every operand that must be concrete (load/store
+address, syscall argument, shift count) is evaluated under a model of the input.
+When a path ends, the model is refined by solving, and the whole path is
+**re-executed from a fresh state** — so a model change re-resolves every address.
 
 ```
-original RIP : 00 00 00 01 00 00 03 72
-win          : 00 00 00 01 00 00 02 d0
-                                  ^^^^^ needed: input bytes 41..42
+$ python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --input-size 72
+[-] no path found (exhausted)          # fork engine: symbolic address
+    states=1 forks=0 clauses=0 elapsed=0.1s
+
+$ python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win \
+      --engine concolic --input-size 72
+[+] PATH FOUND: control-flow hijack -> rip = 0x401028 (win)
+    controlled : input bytes [8, 9, 10, 11, 12, 13, 14, 15]
+    verified   : yes -- concrete x86-64 run executed 0x401028
+    stdout     : 'FLAG{symaddr}\n'
 ```
 
-The reported `controlled_offsets` is exactly `[41, 42]`, and the binary jumps to
-`win` natively. A hardcoded "return address is at offset 24" would have missed
-this; the engine derives it from the actual memory graph.
+Soundness is enforced the same way as everywhere else: the model is replayed on
+the concrete interpreter (and natively) before anything is reported. This is
+concolic concretisation, not array theory — the limits section says so.
+
+## Real CTF: CSAW 2018 Quals `get_it`
+
+`challenges/csaw2018_getit/` contains the published challenge source: a 32-byte
+`gets()` buffer in `main`, and `give_shell()` which runs `system("/bin/sh")`.
+The original binary is a **dynamically linked glibc executable**, which this
+loader deliberately refuses (no dyld/ld.so, no libc). So the unchanged source is
+linked against `runtime.c`, a freestanding `_start`/`gets`/`puts`/`system`
+implemented with raw Linux syscalls only.
+
+```
+$ python3 -m sledge run targets/linux/bin/getit_port --goal hijack:give_shell \
+      --engine concolic --input-size 64
+[+] PATH FOUND: control-flow hijack -> rip = 0x401000 (give_shell)
+    controlled : input bytes [40, 41, 42, 43, 44, 45, 46, 47]
+    verified   : yes -- concrete x86-64 run execve syscall reached
+```
+
+The engine discovers the 32+8 offset itself. Replaying the same payload on the
+real binary (Docker, x86-64) spawns the shell and executes the rest of stdin:
+
+```
+$ cat payload.bin; echo 'echo PWNED' | docker run --rm -i --platform linux/amd64 \
+    -v $PWD:/w:ro -w /w alpine:3.20 ./getit_port
+Do you understand gets?
+PWNED
+```
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    M["Mach-O<br/>LC_SEGMENT_64 · LC_SYMTAB"] --> L["loader<br/>paged memory"]
+    BIN["Mach-O · static ELF"] --> L["loader<br/>segments · symbols"]
     L --> D["x86-64 decoder<br/>ModRM/SIB/REX/rip-rel"]
     D --> C["concrete interpreter<br/>bit-exact flags · syscalls"]
     D --> S["symbolic engine<br/>64-bit bit-vectors"]
-    S -->|"path conditions as assumptions"| B["bit-blaster<br/>Tseitin CNF"]
-    B --> SAT["CDCL solver<br/>1-UIP · VSIDS · Luby"]
-    SAT -->|model| I["input bytes"]
+    S --> F["fork explorer<br/>feasibility pruning"]
+    S --> CO["concolic explorer<br/>model-guided addresses"]
+    F --> BB["bit-blaster → CDCL solver"]
+    CO --> BB
+    BB -->|model| I["input bytes"]
     I --> C
-    C -->|"executed win / crash at target"| P["verified proof"]
-    C -. "differential fuzz" .-> R["real CPU (Rosetta)"]
-    D -. "boundary oracle" .-> O["objdump"]
+    C -->|"executed target / execve"| P["verified proof"]
+    C -. "differential fuzz" .-> R["real CPU (Rosetta / Linux)"]
+    D -. "boundary oracle" .-> O["objdump / llvm-objdump"]
 ```
 
-**Loader** (`macho.py`) parses the 64-bit Mach-O header, segments, sections,
-symbol table and entry point, then maps segments into paged byte-addressable
-memory. **Decoder** (`x86.py`) turns bytes into typed instructions. **CPU**
-(`cpu.py`) implements the integer subset with bit-exact CF/PF/AF/ZF/SF/OF,
-sub-register write semantics, and the macOS syscall ABI (`read`/`write`/`exit`).
-**Symbolic engine** (`sym.py`) executes the same instructions over bit-vectors,
-forks on data-dependent branches, prunes with SAT feasibility queries, and
-treats a symbolic `ret` / `jmp` / indirect `call` target as a goal.
+**Loaders** (`macho.py`, `elf.py`) parse segments, sections, symbols and entry
+points into a common interface; dynamic executables are rejected instead of
+approximated. **Decoder** (`x86.py`) covers the integer subset compilers emit.
+**CPU** (`cpu.py`) implements bit-exact flags, sub-register writes, and both the
+macOS and Linux syscall ABIs (`read`/`write`/`exit`/`execve`). **Engines**
+(`sym.py`) share one instruction semantics: the fork explorer for concrete
+addresses, the concolic explorer for symbolic ones.
 
-Goals: `hijack` (any attacker-controlled RIP), `hijack:SYM` (RIP equals a
-symbol's address), `reach:SYM` (execution reaches a symbol).
+## Verification: independent oracles
 
-## Verification: three independent oracles
-
-| oracle | what it checks | result |
+| oracle | scope | result |
 |---|---|---|
-| `objdump -d` | every instruction boundary in every binary | **322/322** exact (92+60+75+95) |
-| real x86-64 CPU (Rosetta) | interpreter semantics on random inputs | **400/400** agree (4 binaries × 100) |
-| the target binary itself | the synthesized exploit actually runs | every demo prints its flag natively |
+| `objdump` / `llvm-objdump` | every instruction boundary, 6 binaries | **518/518** exact |
+| real x86-64 CPU (Rosetta) | interpreter vs hardware, 4 Mach-O binaries × 100 inputs | **400/400** agree |
+| real x86-64 CPU (Linux/Docker) | synthesized exploits | flag printed / shell spawned |
+| concrete replay | every reported finding | only `verified=yes` is reported |
 
 ```
 $ python3 -m unittest discover -s tests -t .
-Ran 27 tests in 0.9s
+Ran 34 tests in 1.5s
 OK
 ```
 
-CI runs the engine, decoder oracle and all demos on Linux; the two native
-oracles (real-CPU differential, native exploit replay) need macOS + Rosetta and
-run in the same suite locally. The binaries in `targets/bin/` are the exact
-build outputs of `targets/build.sh`, committed so the engine can be tried
-without an Apple toolchain.
-
-The differential oracle is the important one: it compares stdout, exit code and
-crash/no-crash between our interpreter and the real processor. A flag or branch
-bug shows up as a divergent run, not as a mysterious wrong exploit.
-
-## Targets
-
-All targets are freestanding C (`-ffreestanding`, raw `syscall`), built by
-`sh targets/build.sh`:
-
-| file | bug |
-|---|---|
-| `targets/stack_smash.c` | attacker length copied into `char buf[16]`; saved RIP follows |
-| `targets/dispatch.c` | copy overflows `struct obj.data[32]` into `obj.handler`, then `obj.handler()` is called |
-| `targets/license.c` | hash check `((x ^ 0xdeadbeef) * 0x01000193) ^ 0x5a5a5a5a == 0x12345678` |
-| `targets/stack_smash_O1` | the first target rebuilt at -O1 (same source, new layout) |
+CI runs on Linux: it rebuilds the ELF targets with gcc, runs the full suite with
+native ELF execution, and executes every demo. Native Mach-O tests need macOS +
+Rosetta and skip elsewhere; the committed Mach-O fixtures are the exact outputs
+of `targets/build.sh`.
 
 ## Usage
 
 ```bash
-sh targets/build.sh                                    # build the binaries
-python3 -m sledge info   targets/bin/dispatch          # segments + symbols
-python3 -m sledge disasm targets/bin/dispatch          # real disassembly
-python3 -m sledge run    targets/bin/dispatch --goal hijack:win
-python3 -m sledge run    targets/bin/license --goal reach:win
-python3 -m sledge diff   targets/bin/stack_smash --trials 200
-python3 -m sledge fuzz   targets/bin/stack_smash --goal hijack:win --trials 20000
+# Mach-O targets
+sh targets/build.sh
+python3 -m sledge info   targets/bin/stack_smash
+python3 -m sledge disasm targets/bin/stack_smash
+python3 -m sledge run    targets/bin/stack_smash --goal hijack:win
+python3 -m sledge run    targets/bin/license     --goal reach:win
+
+# Linux ELF targets (Docker on macOS, gcc on Linux)
+sh targets/linux/build.sh
+python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win \
+        --engine concolic --input-size 72
+python3 -m sledge run targets/linux/bin/getit_port --goal hijack:give_shell \
+        --engine concolic --input-size 64
+# cross-checks
+python3 -m sledge diff targets/bin/stack_smash --trials 200
+python3 -m sledge fuzz targets/bin/license --goal reach:win --trials 20000
 ```
 
-`--json` emits the witness: input hex, target address, controlled byte offsets,
-concrete replay result and solver statistics.
+Goals: `hijack`, `hijack:SYMBOL`, `reach:SYMBOL`, `execve`. `--json` emits the
+witness (input hex, target, controlled offsets, replay result, solver stats).
+`--engine concolic` enables model-guided address concretisation.
 
 ## Supported subset
 
-`mov`, `lea` (arithmetic, symbolic registers allowed), `add/adc/sub/sbb/and/or/
-xor/cmp/test`, `inc/dec/neg/not`, `shl/shr/sar` (constant counts), `imul`
-(2/3-operand), `movzx`, `movsx`, `movsxd`, `cdqe/cwde/cqo/cdq`, `setcc`,
-`cmovcc`, `push/pop`, `call/ret/jmp/jcc/leave`, `nop` (incl. multi-byte),
-`syscall`.
-
-Memory operands must have concrete addresses; a symbolic address aborts that
-path with `unsupported` instead of being approximated.
+`mov`, `lea`, `add/adc/sub/sbb/and/or/xor/cmp/test`, `inc/dec/neg/not`,
+`shl/shr/sar` (constant counts), `imul`, `movzx`, `movsx`, `movsxd`,
+`cdqe/cwde/cqo/cdq`, `setcc`, `cmovcc`, `push/pop`, `call/ret/jmp/jcc/leave`,
+`nop` (incl. multi-byte), `syscall`. Memory: concrete addresses in fork mode;
+model-concretised addresses in concolic mode.
 
 ## Limits (deliberate and enforced)
 
+* **No dynamic linking.** glibc/ld.so startup is out of scope; the original
+  `get_it` binary cannot be loaded, only the freestanding port. ELF support is
+  static `ET_EXEC` only.
+* **Symbolic addresses are concolic, not a theory.** Arrays are handled by
+  re-execution under a model, not by an SMT array solver; path explosion is
+  bounded by `--max-paths`.
 * No SSE/x87/floating point, no `div`/`idiv`, no one-operand `imul`; unsupported
   instructions abort the path and are counted.
-* Concrete addresses only: no symbolic heap, no array theory, no sym-linked-list
-  targets.
-* Syscalls: `read`/`write`/`exit`; only `read(0, ...)` is modelled symbolically.
-* Static binaries only — no dyld/PLT; targets must not depend on the kernel's
-  argc/argv layout.
-* Single-threaded, one shared solver; each fork copies the sparse memory map.
-* This is not an angr replacement: it is a small, auditable engine whose claims
-  are checked against independent oracles.
-
-## Layout
-
-```
-sledge/
-  sledge/macho.py    Mach-O 64 loader
-  sledge/x86.py      decoder + disassembler
-  sledge/cpu.py      concrete interpreter (ground truth)
-  sledge/sym.py      symbolic executor, path pruning, goals, proof
-  sledge/sat.py      400-line CDCL SAT solver
-  sledge/bv.py       hash-consed bit-vector IR
-  sledge/bitblast.py Tseitin CNF encoder
-  targets/*.c        freestanding x86-64 test binaries
-  tests/             27 tests: decoder oracle, CPU differential, exploits
-```
+* Syscalls: `read`/`write`/`exit`/`execve`; only `read(0, ...)` is symbolic.
+* Single-threaded, one shared solver; forks copy the sparse memory map.
+* Not an angr replacement: a small, auditable engine whose claims are checked
+  against independent oracles.
 
 MIT licensed.

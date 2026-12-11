@@ -7,9 +7,7 @@ on:
 
 jobs:
   linux:
-    # The engine is pure Python; this job exercises the decoder, interpreter,
-    # symbolic search and the demo exploits on checked-in fixtures.
-    # Native-CPU differential tests need macOS + Rosetta and run locally.
+    # Static ELF targets execute natively here; Mach-O native tests skip.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,12 +20,18 @@ jobs:
           sudo apt-get install -y -qq llvm
           tool=$(command -v llvm-objdump-18 || command -v llvm-objdump-17 || command -v llvm-objdump || true)
           if [ -n "$tool" ]; then sudo ln -sf "$tool" /usr/local/bin/llvm-objdump; fi
-          (llvm-objdump --version | head -1) || echo "llvm-objdump unavailable (boundary test will skip)"
+          (llvm-objdump --version | head -1) || echo "llvm-objdump unavailable"
       - name: unit tests
         run: python3 -m unittest discover -s tests -t . -v
-      - name: demo (stack smash)
+      - name: demo (Mach-O stack smash)
         run: python3 -m sledge run targets/bin/stack_smash --goal hijack:win
-      - name: demo (function pointer)
+      - name: demo (Mach-O function pointer)
         run: python3 -m sledge run targets/bin/dispatch --goal hijack:win
-      - name: demo (crackme)
+      - name: demo (Mach-O crackme)
         run: python3 -m sledge run targets/bin/license --goal reach:win
+      - name: demo (symbolic address, concolic)
+        run: python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --engine concolic --input-size 72
+      - name: demo (CSAW 2018 get_it, concolic)
+        run: python3 -m sledge run targets/linux/bin/getit_port --goal hijack:give_shell --engine concolic --input-size 64
+      - name: rebuild ELF targets from source (reproducibility)
+        run: sh targets/linux/build.sh

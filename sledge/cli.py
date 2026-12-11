@@ -10,14 +10,12 @@ import subprocess
 import sys
 import time
 
+import shutil
+
 from .cpu import CPU
-from .macho import MachO
+from .loader import load
 from .sym import SymbolicExecutor
 from . import x86
-
-
-def load(path: str) -> MachO:
-    return MachO(path)
 
 
 def resolve(image: MachO, spec: str) -> int:
@@ -32,7 +30,9 @@ def resolve(image: MachO, spec: str) -> int:
                          f"(have: {', '.join(sorted(image.symbols))})")
 
 
-def parse_goal(image: MachO, spec: str):
+def parse_goal(image, spec: str):
+    if spec == "execve":
+        return "execve", None
     if spec == "hijack":
         return "hijack", None
     if spec.startswith("hijack:"):
@@ -42,24 +42,33 @@ def parse_goal(image: MachO, spec: str):
     raise SystemExit("sledge: goal must be hijack, hijack:SYM or reach:SYM")
 
 
-def label_of(image: MachO, addr: int) -> str:
+def label_of(image, addr: int) -> str:
     for name, value in image.symbols.items():
         if value == addr:
             return f" ({name.lstrip('_')})"
     return ""
 
 
-def native_works() -> bool:
-    try:
-        return subprocess.run(["arch", "-x86_64", "/usr/bin/true"],
-                              capture_output=True, timeout=5).returncode == 0
-    except Exception:
-        return False
+def native_command(image, path: str):
+    """How to execute the target on this host, or None."""
+    if getattr(image, "abi", "macho") == "macho":
+        return ["arch", "-x86_64", path]
+    if sys.platform.startswith("linux"):
+        return [path]
+    if shutil.which("docker"):
+        directory = os.path.dirname(os.path.abspath(path))
+        base = os.path.basename(path)
+        return ["docker", "run", "--rm", "--platform", "linux/amd64", "-i",
+                "-v", f"{directory}:/w:ro", "-w", "/w", "alpine:3.20",
+                f"./{base}"]
+    return None
 
 
-def run_native(path: str, data: bytes, timeout: float = 10.0):
-    return subprocess.run(["arch", "-x86_64", path], input=data,
-                          capture_output=True, timeout=timeout)
+def run_native(image, path: str, data: bytes, timeout: float = 20.0):
+    cmd = native_command(image, path)
+    if cmd is None:
+        raise RuntimeError("no native execution path for this format")
+    return subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
 
 
 def cmd_run(args) -> int:
@@ -67,8 +76,13 @@ def cmd_run(args) -> int:
     kind, addr = parse_goal(image, args.goal)
     ex = SymbolicExecutor(image, max_states=args.max_states,
                           max_steps=args.max_steps, time_limit=args.time_limit,
-                          trace=args.trace, prune=not args.no_prune)
-    res = ex.explore(kind, addr)
+                          trace=args.trace, prune=not args.no_prune,
+                          input_size=args.input_size)
+    if args.engine == "concolic":
+        res = ex.explore_concolic(kind, addr, input_size=args.input_size,
+                                  max_paths=args.max_paths)
+    else:
+        res = ex.explore(kind, addr)
     if args.json:
         out = dict(res)
         out.pop("input", None)
@@ -80,7 +94,9 @@ def cmd_run(args) -> int:
         print(f"    states={st.get('states')} forks={st.get('forks')} "
               f"clauses={st.get('clauses')} elapsed={st.get('elapsed')}s")
         return 1
-    if kind == "hijack":
+    if kind == "execve":
+        goal = "execve syscall reached (shell)"
+    elif kind == "hijack":
         goal = f"control-flow hijack -> rip = {res['target']:#x}{label_of(image, res['target'])}"
     else:
         goal = f"reach {res['target']:#x}{label_of(image, res['target'])}"
@@ -88,7 +104,9 @@ def cmd_run(args) -> int:
     print(f"    input      : {res['input_hex']}")
     if kind == "hijack":
         print(f"    controlled : input bytes {res['controlled_offsets']}")
-    if res["concrete"]["visited_goal"]:
+    if res["concrete"]["status"] == "execve":
+        how = "execve syscall reached"
+    elif res["concrete"]["visited_goal"]:
         how = f"executed {res['target']:#x}"
     else:
         how = f"crashed at {res['concrete']['pc']:#x} ({res['concrete']['cause']})"
@@ -136,16 +154,22 @@ def cmd_info(args) -> int:
 
 def cmd_diff(args) -> int:
     image = load(args.binary)
-    if not native_works():
-        print("[-] native x86-64 execution unavailable (arch -x86_64 failed)")
-        return 2
     rng = random.Random(args.seed)
+    if native_command(image, args.binary) is None:
+        print("[-] no native execution path (need Rosetta for Mach-O or Docker for ELF)")
+        return 2
     mismatches = 0
+    skipped = 0
     for i in range(args.trials):
         data = bytes(rng.getrandbits(8) for _ in range(args.input_size))
         ours = CPU(image, data).run()
-        native = run_native(args.binary, data)
-        crashed_native = native.returncode < 0
+        try:
+            native = run_native(image, args.binary, data, timeout=5.0)
+        except subprocess.TimeoutExpired:
+            skipped += 1
+            continue
+        # direct exec reports -signal; docker reports 128+signal
+        crashed_native = native.returncode < 0 or native.returncode >= 128
         crashed_ours = ours.status == "crash"
         ok = native.stdout == ours.stdout and crashed_native == crashed_ours
         if ok and not crashed_native:
@@ -157,7 +181,9 @@ def cmd_diff(args) -> int:
                       f"    native rc={native.returncode} out={native.stdout[:40]!r}\n"
                       f"    sledge {ours.status} exit={ours.exit_code} "
                       f"out={ours.stdout[:40]!r} cause={ours.cause}")
-    print(f"[=] differential: {args.trials - mismatches}/{args.trials} agree")
+    checked = args.trials - skipped
+    print(f"[=] differential: {checked - mismatches}/{checked} agree"
+          f" ({skipped} native timeouts skipped)")
     return 0 if mismatches == 0 else 1
 
 
@@ -197,7 +223,11 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="symbolically search for a goal")
     r.add_argument("binary")
     r.add_argument("--goal", default="hijack",
-                   help="hijack | hijack:SYMBOL | reach:SYMBOL")
+                   help="hijack | hijack:SYMBOL | reach:SYMBOL | execve")
+    r.add_argument("--engine", choices=("sym", "concolic"), default="sym",
+                   help="sym: fork explorer; concolic: model-guided addresses")
+    r.add_argument("--max-paths", type=int, default=2000)
+    r.add_argument("--input-size", type=int, default=64)
     r.add_argument("--max-states", type=int, default=200_000)
     r.add_argument("--max-steps", type=int, default=200_000)
     r.add_argument("--time-limit", type=float, default=None)

@@ -100,6 +100,8 @@ class CPU:
         self.record = record
         self.visited: list[int] = []
         self.icache: dict[int, x86.Insn] = {}
+        self.abi = getattr(image, "abi", "macho")
+        self.execve_args = None
 
     # ---------------------------------------------------------------- operands
     @staticmethod
@@ -280,7 +282,45 @@ class CPU:
         self._szp(res, size)
         self.write_op(op, insn, res)
 
+    def _sys_read(self, fd: int, buf: int, count: int) -> None:
+        if fd != 0:
+            self.regs[0] = (-9) & MASK64
+            return
+        data = self.stdin[self.in_pos:self.in_pos + count]
+        if not data:
+            self.regs[0] = 0
+            return
+        self.mem.write(buf, data)
+        self.in_pos += len(data)
+        self.regs[0] = len(data)
+
+    def _sys_write(self, fd: int, buf: int, count: int) -> None:
+        if fd in (1, 2):
+            self.stdout += self.mem.read(buf, count)
+            self.regs[0] = count
+        else:
+            self.regs[0] = (-9) & MASK64
+
+    def _syscall_linux(self) -> str | None:
+        number = self.regs[0] & 0xFFFFFFFF
+        if number == 60:                      # exit
+            self.exit_code = self.regs[7] & 0xFFFFFFFF
+            return "exit"
+        if number == 0:                       # read
+            self._sys_read(self.regs[7], self.regs[6], self.regs[2])
+            return None
+        if number == 1:                       # write
+            self._sys_write(self.regs[7], self.regs[6], self.regs[2])
+            return None
+        if number == 59:                      # execve
+            self.execve_args = (self.regs[7], self.regs[6], self.regs[2])
+            return "execve"
+        self.regs[0] = (-38) & MASK64
+        return None
+
     def _syscall(self) -> str | None:
+        if self.abi == "linux":
+            return self._syscall_linux()
         number = self.regs[0] & 0xFFFFFFFF
         if number == SYS_EXIT:
             self.exit_code = self.regs[7] & 0xFFFFFFFF

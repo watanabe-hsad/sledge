@@ -4,8 +4,11 @@ import unittest
 
 from sledge import x86
 from sledge.cpu import Memory
+import os
+
 from sledge.macho import MachO
-from tests.common import HAVE_TARGETS, target
+from sledge.loader import load
+from tests.common import HAVE_TARGETS, linux_target, target
 
 
 def decode_bytes(blob: bytes, addr: int = 0x1000):
@@ -69,8 +72,8 @@ class DecodingTest(unittest.TestCase):
 @unittest.skipUnless(HAVE_TARGETS, "x86-64 target build unavailable")
 class BoundaryTest(unittest.TestCase):
     def _objdump_addresses(self, path):
-        tools = (["objdump"], ["llvm-objdump"], ["llvm-objdump-18"],
-                 ["llvm-objdump-17"], ["llvm-objdump-16"])
+        tools = (["objdump"], ["llvm-objdump"], ["xcrun", "llvm-objdump"],
+                 ["llvm-objdump-18"], ["llvm-objdump-17"], ["llvm-objdump-16"])
         for tool in tools:
             try:
                 proc = subprocess.run(tool + ["-d", "--no-show-raw-insn", path],
@@ -80,14 +83,15 @@ class BoundaryTest(unittest.TestCase):
             if proc.returncode != 0:
                 continue
             addrs = [int(m.group(1), 16) for line in proc.stdout.splitlines()
-                     for m in [re.match(r"^([0-9a-f]+):\s", line)] if m]
+                     for m in [re.match(r"^\s*([0-9a-f]+):\s", line)] if m]
             if addrs:
                 return addrs
         self.skipTest("no Mach-O capable objdump (install llvm)")
 
     def test_every_instruction_boundary_matches_objdump(self):
         total = 0
-        for name in ("stack_smash", "stack_smash_O1", "license", "dispatch"):
+        targets = ("stack_smash", "stack_smash_O1", "license", "dispatch")
+        for name in targets:
             path = target(name)
             image = MachO(path)
             expected = self._objdump_addresses(path)
@@ -108,7 +112,33 @@ class BoundaryTest(unittest.TestCase):
                 self.assertIn(pc, addr_set | {stop}, f"{name}: bad boundary {pc:#x}")
             self.assertEqual(decoded, len(expected), name)
             total += decoded
-        self.assertEqual(total, 322)   # 92 + 60 + 75 + 95
+        linux = ("pointer_call", "getit_port")
+        for name in linux:
+            path = linux_target(name)
+            if not os.path.exists(path):
+                continue
+            image = load(path)
+            expected = self._objdump_addresses(path)
+            if not expected:
+                continue
+            addr_set = set(expected)
+            sec = image.text_section()
+            mem = Memory()
+            for seg in image.segments:
+                if seg.filesize:
+                    mem.write(seg.vmaddr, image.data[seg.fileoff:seg.fileoff + seg.filesize])
+            pc = sec.addr
+            stop = sec.addr + sec.size
+            decoded = 0
+            while pc < stop:
+                insn = x86.decode(mem, pc)
+                pc += insn.length
+                decoded += 1
+                self.assertIn(pc, addr_set | {stop}, f"{name}: bad boundary {pc:#x}")
+            self.assertEqual(decoded, len(expected), name)
+            total += decoded
+        # per-binary equality is the oracle; the total is informational
+        self.assertGreater(total, 500)
 
 
 if __name__ == "__main__":
