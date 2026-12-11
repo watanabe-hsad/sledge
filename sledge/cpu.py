@@ -1,0 +1,490 @@
+"""Concrete x86-64 interpreter for the Sledge subset.
+
+Ground truth for the symbolic engine and for differential testing against the
+real CPU (the same binary is executed natively when Rosetta is available).
+
+Semantics implemented: the integer ALU (add/adc/sub/sbb/and/or/xor/cmp/test),
+inc/dec/neg/not, shifts (shl/shr/sar), imul (1/2/3 operand), mov/lea,
+movzx/movsx/movsxd, setcc, push/pop/call/ret/jmp/jcc/leave, cdqe/cqo/cwde/cdq,
+syscall (read/write/exit), plus compiler nop forms.
+
+Flags are modelled bit-exactly (CF, PF, AF, ZF, SF, OF); DF is always clear.
+"""
+
+from __future__ import annotations
+
+from . import x86
+from .macho import MachO
+
+MASK64 = 0xFFFFFFFFFFFFFFFF
+CF, PF, AF, ZF, SF, OF = 1, 4, 16, 64, 128, 2048
+
+SYS_READ = 0x2000003
+SYS_WRITE = 0x2000004
+SYS_EXIT = 0x2000001
+
+
+class Memory:
+    PAGE_BITS = 12
+    PAGE_SIZE = 1 << PAGE_BITS
+    PAGE_MASK = PAGE_SIZE - 1
+
+    def __init__(self):
+        self.pages: dict[int, bytearray] = {}
+
+    def page(self, addr: int, create: bool = False):
+        pno = addr >> self.PAGE_BITS
+        page = self.pages.get(pno)
+        if page is None and create:
+            page = bytearray(self.PAGE_SIZE)
+            self.pages[pno] = page
+        return page
+
+    def rb(self, addr: int) -> int:
+        page = self.page(addr)
+        if page is None:
+            return 0
+        return page[addr & self.PAGE_MASK]
+
+    def wb(self, addr: int, value: int) -> None:
+        self.page(addr, create=True)[addr & self.PAGE_MASK] = value & 0xFF
+
+    def read(self, addr: int, n: int) -> bytes:
+        return bytes(self.rb(addr + i) for i in range(n))
+
+    def write(self, addr: int, data) -> None:
+        for i, b in enumerate(data):
+            self.wb(addr + i, b)
+
+    def read_int(self, addr: int, size: int) -> int:
+        return int.from_bytes(self.read(addr, size), "little")
+
+    def write_int(self, addr: int, size: int, value: int) -> None:
+        self.write(addr, (value & ((1 << (size * 8)) - 1)).to_bytes(size, "little"))
+
+
+class Result:
+    __slots__ = ("status", "pc", "steps", "stdout", "exit_code", "cause")
+
+    def __init__(self, status, pc, steps, stdout=b"", exit_code=None, cause=""):
+        self.status = status
+        self.pc = pc
+        self.steps = steps
+        self.stdout = stdout
+        self.exit_code = exit_code
+        self.cause = cause
+
+    def __repr__(self):
+        return (f"<{self.status} pc={self.pc:#x} steps={self.steps} "
+                f"exit={self.exit_code} out={self.stdout!r} cause={self.cause!r}>")
+
+
+class CPU:
+    def __init__(self, image: MachO, stdin: bytes = b"", max_steps: int = 200_000,
+                 stack_top: int = 0x7FF000000000, record: bool = False):
+        self.image = image
+        self.mem = Memory()
+        for seg in image.segments:
+            if seg.filesize:
+                self.mem.write(seg.vmaddr, image.data[seg.fileoff:seg.fileoff + seg.filesize])
+        self.regs = [0] * 16
+        self.regs[4] = stack_top
+        self.flags = 0
+        self.rip = image.entry
+        self.stdin = stdin
+        self.in_pos = 0
+        self.stdout = bytearray()
+        self.exit_code = None
+        self.steps = 0
+        self.max_steps = max_steps
+        self.record = record
+        self.visited: list[int] = []
+        self.icache: dict[int, x86.Insn] = {}
+
+    # ---------------------------------------------------------------- operands
+    @staticmethod
+    def _mask(size: int) -> int:
+        return (1 << (size * 8)) - 1
+
+    def ea(self, mem: x86.Mem, insn) -> int:
+        addr = mem.disp
+        if mem.rip:
+            addr += insn.addr + insn.length
+        if mem.base is not None:
+            addr += self.regs[mem.base]
+        if mem.index is not None:
+            addr += self.regs[mem.index] * mem.scale
+        return addr & MASK64
+
+    def read_reg(self, reg: x86.Reg) -> int:
+        raw = self.regs[reg.idx]
+        if reg.size == 8:
+            return raw
+        if reg.size == 4:
+            return raw & 0xFFFFFFFF
+        if reg.size == 2:
+            return raw & 0xFFFF
+        if reg.high8:
+            return (self.regs[reg.idx - 4] >> 8) & 0xFF
+        return raw & 0xFF
+
+    def write_reg(self, reg: x86.Reg, value: int) -> None:
+        value &= self._mask(reg.size)
+        if reg.size == 8:
+            self.regs[reg.idx] = value
+        elif reg.size == 4:
+            self.regs[reg.idx] = value
+        elif reg.size == 2:
+            self.regs[reg.idx] = (self.regs[reg.idx] & ~0xFFFF) | value
+        elif reg.high8:
+            idx = reg.idx - 4
+            self.regs[idx] = (self.regs[idx] & ~0xFF00) | (value << 8)
+        else:
+            self.regs[reg.idx] = (self.regs[reg.idx] & ~0xFF) | value
+
+    def read_op(self, op, insn) -> int:
+        if isinstance(op, x86.Reg):
+            return self.read_reg(op)
+        if isinstance(op, x86.Imm):
+            return op.value & self._mask(op.size)
+        if isinstance(op, x86.Mem):
+            return self.mem.read_int(self.ea(op, insn), op.size)
+        raise TypeError(op)
+
+    def write_op(self, op, insn, value: int) -> None:
+        if isinstance(op, x86.Reg):
+            self.write_reg(op, value)
+        elif isinstance(op, x86.Mem):
+            self.mem.write_int(self.ea(op, insn), op.size, value)
+        else:
+            raise TypeError(op)
+
+    # ------------------------------------------------------------------ flags
+    def _szp(self, res: int, size: int) -> None:
+        bits = size * 8
+        res &= (1 << bits) - 1
+        self.flags &= ~(ZF | SF | PF)
+        if res == 0:
+            self.flags |= ZF
+        if res & (1 << (bits - 1)):
+            self.flags |= SF
+        if bin(res & 0xFF).count("1") % 2 == 0:
+            self.flags |= PF
+
+    def _alu(self, name: str, a: int, b: int, size: int) -> int:
+        bits = size * 8
+        mask = (1 << bits) - 1
+        sign = 1 << (bits - 1)
+        a &= mask
+        b &= mask
+        carry = 1 if (name in ("adc", "sbb") and self.flags & CF) else 0
+        if name in ("add", "adc", "sub", "sbb", "cmp"):
+            if name in ("add", "adc"):
+                total = a + b + carry
+                res = total & mask
+                self.flags &= ~(CF | OF | AF)
+                if total > mask:
+                    self.flags |= CF
+                if ((~(a ^ b)) & (a ^ res) & sign):
+                    self.flags |= OF
+            else:
+                total = a - b - carry
+                res = total & mask
+                self.flags &= ~(CF | OF | AF)
+                if a < b + carry:
+                    self.flags |= CF
+                if ((a ^ b) & (a ^ res) & sign):
+                    self.flags |= OF
+            if (a ^ b ^ res) & 0x10:
+                self.flags |= AF
+            self._szp(res, size)
+            return res
+        if name in ("and", "or", "xor", "test"):
+            if name in ("and", "test"):
+                res = a & b
+            elif name == "or":
+                res = a | b
+            else:
+                res = a ^ b
+            self.flags &= ~(CF | OF | AF)
+            self._szp(res, size)
+            return res
+        raise ValueError(name)
+
+    def _incdec(self, op, insn, delta: int) -> None:
+        a = self.read_op(op, insn)
+        bits = op.size * 8
+        mask = (1 << bits) - 1
+        sign = 1 << (bits - 1)
+        res = (a + delta) & mask
+        old_cf = self.flags & CF
+        self.flags &= ~(OF | AF | ZF | SF | PF)
+        if delta > 0:
+            if a == sign - 1:
+                self.flags |= OF
+        elif a == sign:
+            self.flags |= OF
+        if (a ^ delta ^ res) & 0x10:
+            self.flags |= AF
+        self.flags |= old_cf
+        self._szp(res, op.size)
+        self.write_op(op, insn, res)
+
+    def _push(self, value: int) -> None:
+        self.regs[4] = (self.regs[4] - 8) & MASK64
+        self.mem.write_int(self.regs[4], 8, value)
+
+    def _pop(self) -> int:
+        value = self.mem.read_int(self.regs[4], 8)
+        self.regs[4] = (self.regs[4] + 8) & MASK64
+        return value
+
+    def _cond(self, cc: str) -> bool:
+        f = self.flags
+        cf, zf, sf, of, pf = (bool(f & CF), bool(f & ZF), bool(f & SF),
+                              bool(f & OF), bool(f & PF))
+        return {
+            "o": of, "no": not of, "b": cf, "ae": not cf,
+            "e": zf, "ne": not zf, "be": cf or zf, "a": not cf and not zf,
+            "s": sf, "ns": not sf, "p": pf, "np": not pf,
+            "l": sf != of, "ge": sf == of,
+            "le": zf or (sf != of), "g": not zf and sf == of,
+        }[cc]
+
+    def _shift(self, op, insn, kind: str, count: int) -> None:
+        size = op.size
+        bits = size * 8
+        mask = (1 << bits) - 1
+        a = self.read_op(op, insn) & mask
+        count &= 0x3F if size == 8 else 0x1F
+        if count == 0:
+            return
+        if kind == "shl":
+            res = (a << count) & mask
+            cf = (a >> (bits - count)) & 1
+            of = ((res >> (bits - 1)) & 1) ^ cf
+        elif kind == "shr":
+            res = a >> count
+            cf = (a >> (count - 1)) & 1
+            of = (a >> (bits - 1)) & 1
+        else:
+            signed = a - (1 << bits) if a & (1 << (bits - 1)) else a
+            res = (signed >> count) & mask
+            cf = (a >> (count - 1)) & 1
+            of = 0
+        self.flags &= ~(CF | OF | AF)
+        if cf:
+            self.flags |= CF
+        if of:
+            self.flags |= OF
+        self._szp(res, size)
+        self.write_op(op, insn, res)
+
+    def _syscall(self) -> str | None:
+        number = self.regs[0] & 0xFFFFFFFF
+        if number == SYS_EXIT:
+            self.exit_code = self.regs[7] & 0xFFFFFFFF
+            return "exit"
+        if number == SYS_READ:
+            fd, buf, count = self.regs[7], self.regs[6], self.regs[2]
+            if fd != 0:
+                self.regs[0] = (-9) & MASK64
+                return None
+            data = self.stdin[self.in_pos:self.in_pos + count]
+            if not data:
+                self.regs[0] = 0
+                return None
+            self.mem.write(buf, data)
+            self.in_pos += len(data)
+            self.regs[0] = len(data)
+            return None
+        if number == SYS_WRITE:
+            fd, buf, count = self.regs[7], self.regs[6], self.regs[2]
+            if fd in (1, 2):
+                self.stdout += self.mem.read(buf, count)
+                self.regs[0] = count
+            else:
+                self.regs[0] = (-9) & MASK64
+            return None
+        self.regs[0] = (-38) & MASK64
+        return None
+
+    # ---------------------------------------------------------------- execute
+    def run(self) -> Result:
+        while True:
+            if self.steps >= self.max_steps:
+                return Result("limit", self.rip, self.steps, bytes(self.stdout),
+                              cause=f"step limit {self.max_steps}")
+            pc = self.rip
+            if not self.image.is_executable(pc):
+                return Result("crash", pc, self.steps, bytes(self.stdout),
+                              cause="pc outside text")
+            if self.record:
+                self.visited.append(pc)
+            try:
+                insn = self.icache.get(pc)
+                if insn is None:
+                    insn = x86.decode(self.mem, pc)
+                    self.icache[pc] = insn
+            except x86.DecodeError as exc:
+                return Result("crash", pc, self.steps, bytes(self.stdout), cause=str(exc))
+            self.rip = pc + insn.length
+            try:
+                stop = self._exec(insn)
+            except (TypeError, ValueError, KeyError) as exc:
+                return Result("crash", pc, self.steps, bytes(self.stdout),
+                              cause=f"unsupported: {exc}")
+            if stop is not None:
+                return Result(stop, pc, self.steps, bytes(self.stdout),
+                              exit_code=self.exit_code, cause=insn.op)
+            self.steps += 1
+
+    def _exec(self, insn: x86.Insn) -> str | None:
+        op = insn.op
+        if op == "nop":
+            return None
+        if op == "syscall":
+            return self._syscall()
+        if op == "mov":
+            self.write_op(insn.dst, insn, self.read_op(insn.src, insn))
+            return None
+        if op == "lea":
+            self.write_op(insn.dst, insn, self.ea(insn.src, insn))
+            return None
+        if op in ("add", "adc", "sub", "sbb", "and", "or", "xor", "cmp", "test"):
+            a = self.read_op(insn.dst, insn)
+            b = self.read_op(insn.src, insn)
+            res = self._alu(op, a, b, insn.dst.size)
+            if op not in ("cmp", "test"):
+                self.write_op(insn.dst, insn, res)
+            return None
+        if op == "inc":
+            self._incdec(insn.dst, insn, 1)
+            return None
+        if op == "dec":
+            self._incdec(insn.dst, insn, -1)
+            return None
+        if op == "neg":
+            size = insn.dst.size
+            mask = self._mask(size)
+            a = self.read_op(insn.dst, insn) & mask
+            res = (-a) & mask
+            self.flags &= ~(CF | OF | AF)
+            if a:
+                self.flags |= CF
+            if a == (1 << (size * 8 - 1)):
+                self.flags |= OF
+            if a & 0xF:
+                self.flags |= AF
+            self._szp(res, size)
+            self.write_op(insn.dst, insn, res)
+            return None
+        if op == "not":
+            size = insn.dst.size
+            self.write_op(insn.dst, insn,
+                          (~self.read_op(insn.dst, insn)) & self._mask(size))
+            return None
+        if op == "imul":
+            size = insn.dst.size if insn.dst is not None else insn.size
+            bits = size * 8
+            mask = (1 << bits) - 1
+            if insn.src is None:
+                a = self.regs[0] & mask
+                b = self.read_op(insn.dst, insn) & mask
+                full = self._signed(a, size) * self._signed(b, size)
+                self.regs[0] = full & mask
+                self.regs[2] = (full >> bits) & mask
+                res = self.regs[0]
+            elif insn.src2 is not None:
+                a = self.read_op(insn.src, insn) & mask
+                b = insn.src2.value & mask
+                full = self._signed(a, size) * self._signed(b, size)
+                res = full & mask
+                self.write_op(insn.dst, insn, res)
+            else:
+                a = self.read_op(insn.dst, insn) & mask
+                b = self.read_op(insn.src, insn) & mask
+                full = self._signed(a, size) * self._signed(b, size)
+                res = full & mask
+                self.write_op(insn.dst, insn, res)
+            self.flags &= ~(CF | OF)
+            if not (-(1 << (bits - 1)) <= full < (1 << (bits - 1))):
+                self.flags |= CF | OF
+            self._szp(res, size)
+            return None
+        if op in ("shl", "shr", "sar"):
+            count = self.read_op(insn.src, insn) if insn.src is not None else 1
+            self._shift(insn.dst, insn, op, count)
+            return None
+        if op == "push":
+            self._push(self.read_op(insn.src, insn))
+            return None
+        if op == "pop":
+            self.write_op(insn.dst, insn, self._pop())
+            return None
+        if op == "call":
+            target = insn.target if insn.target is not None else self.read_op(insn.src, insn)
+            self._push(self.rip)
+            self.rip = target & MASK64
+            return None
+        if op == "jmp":
+            target = insn.target if insn.target is not None else self.read_op(insn.src, insn)
+            self.rip = target & MASK64
+            return None
+        if op == "jcc":
+            if self._cond(insn.cond):
+                self.rip = insn.target & MASK64
+            return None
+        if op == "ret":
+            self.rip = self._pop()
+            if insn.imm:
+                self.regs[4] = (self.regs[4] + insn.imm) & MASK64
+            return None
+        if op == "leave":
+            self.regs[4] = self.regs[5]
+            self.regs[5] = self._pop()
+            return None
+        if op == "cdqe":
+            v = self.regs[0] & 0xFFFFFFFF
+            if v & 0x80000000:
+                v -= 1 << 32
+            self.regs[0] = v & MASK64
+            return None
+        if op == "cwde":
+            v = self.regs[0] & 0xFFFF
+            if v & 0x8000:
+                v -= 1 << 16
+            self.regs[0] = (self.regs[0] & ~0xFFFFFFFF) | (v & 0xFFFFFFFF)
+            return None
+        if op == "cqo":
+            self.regs[2] = MASK64 if self.regs[0] & (1 << 63) else 0
+            return None
+        if op == "cdq":
+            self.regs[2] = 0xFFFFFFFF if self.regs[0] & 0x80000000 else 0
+            return None
+        if op in ("movzx", "movsx", "movsxd"):
+            size = insn.dst.size
+            raw = self.read_op(insn.src, insn)
+            srcsize = insn.src.size
+            if op == "movzx":
+                value = raw & self._mask(srcsize)
+            else:
+                value = self._signed(raw, srcsize) & self._mask(size)
+            self.write_op(insn.dst, insn, value)
+            return None
+        if op == "cmovcc":
+            if self._cond(insn.cond):
+                self.write_op(insn.dst, insn, self.read_op(insn.src, insn))
+            return None
+        if op == "setcc":
+            self.write_op(insn.dst, insn, 1 if self._cond(insn.cond) else 0)
+            return None
+        if op == "int3":
+            return "crash"
+        raise ValueError(f"unsupported op {op}")
+
+    @staticmethod
+    def _signed(value: int, size: int) -> int:
+        bits = size * 8
+        value &= (1 << bits) - 1
+        return value - (1 << bits) if value & (1 << (bits - 1)) else value

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sledge"
+version = "1.0.0"
+description = "Symbolic execution and exploit synthesis for real x86-64 Mach-O binaries"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+
+[project.scripts]
+sledge = "sledge.cli:main"
+
+[tool.setuptools]
+packages = ["sledge"]
