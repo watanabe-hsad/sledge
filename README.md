@@ -1,6 +1,6 @@
 # Sledge
 
-[![tests](https://github.com/watanabe-hsad/sledge/actions/workflows/test.yml/badge.svg)](https://github.com/watanabe-hsad/sledge/actions/workflows/test.yml)
+[![tests](https://github.com/watanabe-hsad/sledge/actions/workflows/ci.yml/badge.svg)](https://github.com/watanabe-hsad/sledge/actions/workflows/ci.yml)
 
 **Symbolic execution and exploit synthesis for real x86-64 binaries — built from
 scratch.** Its own Mach-O loader, x86-64 decoder, CPU interpreter, bit-blaster
