@@ -112,7 +112,7 @@ class BoundaryTest(unittest.TestCase):
                 self.assertIn(pc, addr_set | {stop}, f"{name}: bad boundary {pc:#x}")
             self.assertEqual(decoded, len(expected), name)
             total += decoded
-        linux = ("pointer_call", "getit_port")
+        linux = ("pointer_call", "getit_port", "rop_only", "mul_overflow", "heap_overflow")
         for name in linux:
             path = linux_target(name)
             if not os.path.exists(path):

@@ -50,6 +50,22 @@ class ExtractSemanticsTest(unittest.TestCase):
                 signed -= 1 << w
             self.assertEqual(bv.evaluate(bv.b_sext(b, 16), env), signed & 0xFFFF)
 
+    def test_nested_extracts(self):
+        rng = random.Random(17)
+        for _ in range(200):
+            w = rng.choice((16, 32))
+            x = bv.var("x", w)
+            hi1 = rng.randrange(w)
+            lo1 = rng.randrange(hi1 + 1)
+            inner = bv.b_extract(x, hi1, lo1)
+            hi2 = rng.randrange(inner.w)
+            lo2 = rng.randrange(hi2 + 1)
+            outer = bv.b_extract(inner, hi2, lo2)
+            value = rng.getrandbits(w)
+            env = {"x": value}
+            want = (value >> (lo1 + lo2)) & ((1 << (hi2 - lo2 + 1)) - 1)
+            self.assertEqual(bv.evaluate(outer, env), want)
+
     def test_width_mismatch_is_rejected(self):
         with self.assertRaises(AssertionError):
             bv.b_eq(bv.const(1, 8), bv.const(1, 16))

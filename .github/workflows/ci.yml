@@ -33,5 +33,11 @@ jobs:
         run: python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --engine concolic --input-size 72
       - name: demo (CSAW 2018 get_it, concolic)
         run: python3 -m sledge run targets/linux/bin/getit_port --goal hijack:give_shell --engine concolic --input-size 64
+      - name: demo (heap overflow)
+        run: python3 -m sledge run targets/linux/bin/heap_overflow --goal hijack:win --input-size 168
+      - name: demo (ROP to execve, native)
+        run: python3 -m sledge rop targets/linux/bin/rop_only --native
+      - name: benchmark corpus
+        run: python3 bench/run.py
       - name: rebuild ELF targets from source (reproducibility)
         run: sh targets/linux/build.sh

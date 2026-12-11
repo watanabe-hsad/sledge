@@ -59,7 +59,7 @@ HAVE_NATIVE = native_ok()
 HAVE_LINUX_TARGETS = ensure_linux_targets()
 
 
-def native_command(image, path):
+def native_command(image, path, timeout=10):
     if getattr(image, "abi", "macho") == "macho":
         return ["arch", "-x86_64", path]
     if sys.platform.startswith("linux"):
@@ -68,13 +68,14 @@ def native_command(image, path):
         directory = os.path.dirname(os.path.abspath(path))
         base = os.path.basename(path)
         return ["docker", "run", "--rm", "--platform", "linux/amd64", "-i",
+                "--label", "sledge=1",
                 "-v", f"{directory}:/w:ro", "-w", "/w", "alpine:3.20",
-                f"./{base}"]
+                "sh", "-c", f"timeout {timeout} ./{base}"]
     return None
 
 
 def run_native(image, path, data, timeout=60):
-    cmd = native_command(image, path)
+    cmd = native_command(image, path, timeout=max(2, int(timeout) - 1))
     if cmd is None:
         raise RuntimeError("no native execution path")
     return subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)

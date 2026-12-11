@@ -15,6 +15,7 @@ import shutil
 from .cpu import CPU
 from .loader import load
 from .sym import SymbolicExecutor
+from .rop import synthesize_execve, describe
 from . import x86
 
 
@@ -49,7 +50,7 @@ def label_of(image, addr: int) -> str:
     return ""
 
 
-def native_command(image, path: str):
+def native_command(image, path: str, timeout: int = 5):
     """How to execute the target on this host, or None."""
     if getattr(image, "abi", "macho") == "macho":
         return ["arch", "-x86_64", path]
@@ -58,14 +59,17 @@ def native_command(image, path: str):
     if shutil.which("docker"):
         directory = os.path.dirname(os.path.abspath(path))
         base = os.path.basename(path)
+        # --label + in-container timeout: a killed client can never leave an
+        # orphan container looping forever.
         return ["docker", "run", "--rm", "--platform", "linux/amd64", "-i",
+                "--label", "sledge=1",
                 "-v", f"{directory}:/w:ro", "-w", "/w", "alpine:3.20",
-                f"./{base}"]
+                "sh", "-c", f"timeout {timeout} ./{base}"]
     return None
 
 
 def run_native(image, path: str, data: bytes, timeout: float = 20.0):
-    cmd = native_command(image, path)
+    cmd = native_command(image, path, timeout=max(2, int(timeout) - 1))
     if cmd is None:
         raise RuntimeError("no native execution path for this format")
     return subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
@@ -187,6 +191,30 @@ def cmd_diff(args) -> int:
     return 0 if mismatches == 0 else 1
 
 
+def cmd_rop(args) -> int:
+    image = load(args.binary)
+    res = synthesize_execve(image, input_size=args.input_size)
+    if args.json:
+        out = dict(res)
+        payload = out.pop("payload", None)
+        out["payload_hex"] = payload.hex() if payload else None
+        print(json.dumps(out, indent=2, default=str))
+        return 0 if res.get("verified") else 1
+    if not res.get("found"):
+        print(f"[-] {res['reason']}")
+        return 1
+    print(f"[+] ROP chain -> execve(\"/bin/sh\"): rip offset {res['offset']}")
+    for line in describe(image, res["chain"]):
+        print(f"    {line}")
+    print(f"    verified   : {'yes' if res['verified'] else 'NO'} "
+          f"-- concrete {res['concrete']['status']} (rax=59)")
+    if args.native:
+        native = run_native(image, args.binary,
+                            res["payload"] + b"\necho PWNED\n", timeout=30)
+        print(f"    native     : rc={native.returncode} stdout={native.stdout!r}")
+    return 0 if res.get("verified") else 1
+
+
 def cmd_fuzz(args) -> int:
     image = load(args.binary)
     kind, addr = parse_goal(image, args.goal)
@@ -245,6 +273,13 @@ def build_parser() -> argparse.ArgumentParser:
     i = sub.add_parser("info", help="segments, entry point and symbols")
     i.add_argument("binary")
     i.set_defaults(func=cmd_info)
+
+    rp = sub.add_parser("rop", help="synthesize an execve(\"/bin/sh\") ROP chain")
+    rp.add_argument("binary")
+    rp.add_argument("--input-size", type=int, default=512)
+    rp.add_argument("--native", action="store_true")
+    rp.add_argument("--json", action="store_true")
+    rp.set_defaults(func=cmd_rop)
 
     f = sub.add_parser("fuzz", help="random search baseline")
     f.add_argument("binary")

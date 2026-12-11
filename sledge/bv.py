@@ -325,7 +325,7 @@ def b_extract(a: BV, hi: int, lo: int) -> BV:
         return a
     op = a.op
     if op == "extract":
-        return b_extract(a.args[0], a.args[2] + lo, a.args[2] + hi)
+        return b_extract(a.args[0], a.args[2] + hi, a.args[2] + lo)
     if op == "not":
         return b_not(b_extract(a.args[0], hi, lo))
     if op in ("and", "or", "xor"):
