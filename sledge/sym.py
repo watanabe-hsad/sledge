@@ -20,10 +20,11 @@ import time
 from collections import defaultdict
 
 from . import bv
-from .bitblast import BitBlaster
-from .cpu import Memory, CPU, MASK64
+from .cpu import Memory, CPU, MASK64, TLS_BASE
 from .macho import MachO
-from .sat import Solver
+from .memory import CoWMemory
+from .models import MemorySafetyBug, STACK_CANARY, ShadowHeap, dispatch_symbolic
+from .solver import BuiltinCDCLBackend, SolverBackend, make_backend
 from . import x86
 
 W64 = 64
@@ -42,29 +43,42 @@ class Unsupported(Exception):
 
 
 class State:
-    __slots__ = ("rip", "regs", "flags", "mem", "path", "steps", "input_pos", "trace")
+    __slots__ = ("rip", "regs", "xmm", "flags", "mem", "heap", "path",
+                 "steps", "input_pos", "trace")
 
-    def __init__(self, rip, regs, flags, mem, path, steps=0, input_pos=0, trace=None):
+    def __init__(self, rip, regs, flags, mem, path, steps=0, input_pos=0,
+                 trace=None, xmm=None, heap: ShadowHeap | None = None):
         self.rip = rip
         self.regs = regs
+        self.xmm = xmm if xmm is not None else [bv.const(0, 128)] * 16
         self.flags = flags
-        self.mem = mem
+        self.mem = mem if isinstance(mem, CoWMemory) else CoWMemory()
+        self.heap = heap if heap is not None else ShadowHeap()
         self.path = path
         self.steps = steps
         self.input_pos = input_pos
         self.trace = trace
 
     def clone(self):
-        return State(self.rip, list(self.regs), dict(self.flags), dict(self.mem),
-                     self.path, self.steps, self.input_pos,
-                     list(self.trace) if self.trace is not None else None)
+        return State(
+            self.rip, list(self.regs), dict(self.flags), self.mem.clone(),
+            self.path, self.steps, self.input_pos,
+            list(self.trace) if self.trace is not None else None,
+            list(self.xmm), self.heap.clone(),
+        )
 
 
 class SymbolicExecutor:
+    def __new__(cls, image, *args, **kwargs):
+        if cls is SymbolicExecutor and getattr(image, "arch", "x86_64") == "arm64":
+            from .arm64_exec import Arm64SymbolicExecutor
+            return Arm64SymbolicExecutor(image, *args, **kwargs)
+        return super().__new__(cls)
+
     def __init__(self, image, max_states: int = 200_000,
                  max_steps: int = 200_000, time_limit: float | None = None,
                  trace: bool = False, prune: bool = True, concolic: bool = False,
-                 input_size: int = 64):
+                 input_size: int = 64, backend: str = "cdcl"):
         self.image = image
         self.max_states = max_states
         self.max_steps = max_steps
@@ -73,10 +87,16 @@ class SymbolicExecutor:
         self.prune = prune
         self.concolic = concolic
         self.model = None
-        self.branches: list[tuple[tuple, int]] = []
+        self.branches: list[tuple[tuple, object]] = []
+        self.branch_pcs: list[int] = []
         self.input_size = input_size
-        self.solver = Solver()
-        self.blaster = BitBlaster(self.solver)
+        self.backend: SolverBackend = make_backend(backend)
+        if isinstance(self.backend, BuiltinCDCLBackend):
+            self.solver = self.backend.solver
+            self.blaster = self.backend.blaster
+        else:
+            self.solver = None
+            self.blaster = None
         self.input_nodes: dict[str, bv.BV] = {}
         self.image_bytes: dict[int, int] = {}
         self.image_mem = Memory()
@@ -86,12 +106,31 @@ class SymbolicExecutor:
                 self.image_mem.write(seg.vmaddr, chunk)
                 for off, byte in enumerate(chunk):
                     self.image_bytes[seg.vmaddr + off] = byte
+        for slot_addr, target_val in getattr(image, "reloc_patches", {}).items():
+            raw = (target_val & MASK64).to_bytes(8, "little")
+            self.image_mem.write(slot_addr, raw)
+            for off, byte in enumerate(raw):
+                self.image_bytes[slot_addr + off] = byte
+        # Initialize TLS stack canary slot (fs:0x28)
+        canary_raw = STACK_CANARY.to_bytes(8, "little")
+        for off, byte in enumerate(canary_raw):
+            self.image_bytes[TLS_BASE + 0x28 + off] = byte
+        self.extern_stubs: dict[int, str] = getattr(image, "extern_stubs", {})
         self.stats = {"states": 0, "forks": 0, "halts": 0, "crashes": 0,
-                      "unsupported": 0, "feasibility_queries": 0, "paths": 0}
+                      "bugs": 0, "unsupported": 0, "feasibility_queries": 0, "paths": 0}
         self.icache: dict[int, x86.Insn] = {}
+
+    def _fresh_input_byte(self, idx: int) -> bv.BV:
+        name = f"in_{idx}"
+        node = self.input_nodes.get(name)
+        if node is None:
+            node = bv.var(name, 8)
+            self.input_nodes[name] = node
+        return node
 
     # ------------------------------------------------------------------ memory
     def _read_mem(self, st: State, addr: int, size: int) -> bv.BV:
+        st.heap.check_access(addr, size, is_write=False)
         out = None
         for i in range(size):
             byte = st.mem.get(addr + i)
@@ -102,14 +141,21 @@ class SymbolicExecutor:
         return out
 
     def _write_mem(self, st: State, addr: int, size: int, value: bv.BV) -> None:
+        st.heap.check_access(addr, size, is_write=True)
         for i in range(size):
             st.mem[addr + i] = bv.b_extract(value, 8 * i + 7, 8 * i)
 
-    def _addr(self, node: bv.BV) -> int:
+    def _addr(self, node: bv.BV, st: State | None = None) -> int:
         if node.op == "const":
             return node.args[0]
-        if self.model is not None:      # concolic: concretise with the model
-            return bv.evaluate(node, self.model) & MASK64
+        if self.model is not None:      # concolic: sound model-guided concretisation
+            concrete = bv.evaluate(node, self.model) & MASK64
+            if st is not None:
+                eq_tok = self.backend.encode(bv.b_eq(node, _c(concrete)))
+                self.branches.append((st.path, self.backend.negate(eq_tok)))
+                self.branch_pcs.append(st.rip)
+                st.path = st.path + (eq_tok,)
+            return concrete
         raise Unsupported(f"symbolic address {bv.to_str(node)[:60]}")
 
     # ---------------------------------------------------------------- registers
@@ -144,17 +190,21 @@ class SymbolicExecutor:
 
     def ea(self, st: State, mem: x86.Mem, insn) -> int:
         total = _c(mem.disp)
+        if mem.seg in (0x64, 0x65):
+            total = bv.b_add(total, _c(TLS_BASE))
         if mem.rip:
             total = bv.b_add(total, _c(insn.addr + insn.length))
         if mem.base is not None:
             total = bv.b_add(total, st.regs[mem.base])
         if mem.index is not None:
             total = bv.b_add(total, bv.b_mul(st.regs[mem.index], _c(mem.scale)))
-        return self._addr(total)
+        return self._addr(total, st)
 
     def read_op(self, st: State, op, insn) -> bv.BV:
         if isinstance(op, x86.Reg):
             return self.read_reg(st, op)
+        if isinstance(op, x86.XmmReg):
+            return st.xmm[op.idx]
         if isinstance(op, x86.Imm):
             return _c(op.value, op.size)
         if isinstance(op, x86.Mem):
@@ -164,6 +214,8 @@ class SymbolicExecutor:
     def write_op(self, st: State, op, insn, value: bv.BV) -> None:
         if isinstance(op, x86.Reg):
             self.write_reg(st, op, value)
+        elif isinstance(op, x86.XmmReg):
+            st.xmm[op.idx] = value
         elif isinstance(op, x86.Mem):
             self._write_mem(st, self.ea(st, op, insn), op.size, value)
         else:
@@ -245,28 +297,29 @@ class SymbolicExecutor:
 
     # -------------------------------------------------------------------- stack
     def push(self, st: State, value: bv.BV) -> None:
-        sp = self._addr(st.regs[4]) - 8
+        sp = self._addr(st.regs[4], st) - 8
         self._write_mem(st, sp & MASK64, 8, value)
         st.regs[4] = _c(sp)
 
     def pop(self, st: State) -> bv.BV:
-        sp = self._addr(st.regs[4])
+        sp = self._addr(st.regs[4], st)
         value = self._read_mem(st, sp, 8)
         st.regs[4] = _c(sp + 8)
         return value
 
     # ------------------------------------------------------------------- solver
-    def feasible(self, path, lit) -> bool:
+    def feasible(self, path, tok) -> bool:
         self.stats["feasibility_queries"] += 1
-        return self.solver.solve(path + (lit,))
+        return self.backend.check(path + (tok,))
 
     def fork(self, st: State, cond: bv.BV, taken: int, fall: int):
-        lit = self.blaster.lit_of(cond)
+        tok = self.backend.encode(cond)
+        neg = self.backend.negate(tok)
         out = []
-        for want, l in ((True, lit), (False, -lit)):
-            if not self.prune or self.feasible(st.path, l):
+        for want, t in ((True, tok), (False, neg)):
+            if not self.prune or self.feasible(st.path, t):
                 child = st.clone()
-                child.path = st.path + (l,)
+                child.path = st.path + (t,)
                 child.rip = taken if want else fall
                 out.append(child)
         self.stats["forks"] += 1
@@ -287,9 +340,9 @@ class SymbolicExecutor:
         if getattr(self.image, "abi", "macho") == "linux" and num == 59:
             return "execve"
         if num == read_nr:                        # read
-            fd = self._addr(st.regs[7])
-            buf = self._addr(st.regs[6])
-            count = self._addr(st.regs[2])
+            fd = self._addr(st.regs[7], st)
+            buf = self._addr(st.regs[6], st)
+            count = self._addr(st.regs[2], st)
             if fd != 0:
                 raise Unsupported(f"read from fd {fd}")
             if count > 0x1000:
@@ -299,13 +352,9 @@ class SymbolicExecutor:
             if got <= 0:
                 st.regs[0] = _c(0)          # EOF
                 return None
+            st.heap.check_access(buf, got, is_write=True)
             for i in range(got):
-                name = f"in_{st.input_pos + i}"
-                node = self.input_nodes.get(name)
-                if node is None:
-                    node = bv.var(name, 8)
-                    self.input_nodes[name] = node
-                st.mem[buf + i] = node
+                st.mem[buf + i] = self._fresh_input_byte(st.input_pos + i)
             st.input_pos += got
             st.regs[0] = _c(got)
             return None
@@ -318,11 +367,7 @@ class SymbolicExecutor:
     # ---------------------------------------------------------------- explore
     def explore(self, goal: str = "hijack", extra_addr: int | None = None):
         t0 = time.perf_counter()
-        flags = {k: _b(False) for k in ("cf", "pf", "af", "zf", "sf", "of")}
-        init = State(self.image.entry, [_c(0)] * 16, flags, {},
-                     path=(), trace=[] if self.trace else None,
-                     input_pos=0)
-        init.regs[4] = _c(0x7FF000000000)
+        init = self._initial_state()
         work = [init]
         while work:
             st = work.pop()
@@ -342,31 +387,29 @@ class SymbolicExecutor:
                 self.stats["halts"] += 1
             elif kind == "crash":
                 self.stats["crashes"] += 1
+            elif kind == "bug":
+                self.stats["bugs"] += 1
             elif kind == "unsupported":
                 self.stats["unsupported"] += 1
         return {"found": False, "reason": "exhausted", "stats": self._stats(t0)}
 
     def _materialize_input(self, size: int) -> None:
         for i in range(size):
-            name = f"in_{i}"
-            node = self.input_nodes.get(name)
-            if node is None:
-                node = bv.var(name, 8)
-                self.input_nodes[name] = node
-            self.blaster.bits_of(node)
+            node = self._fresh_input_byte(i)
+            self.backend.materialize(node)
 
     def _initial_state(self, path=()) -> State:
         flags = {k: _b(False) for k in ("cf", "pf", "af", "zf", "sf", "of")}
         regs = [_c(0)] * 16
         regs[4] = _c(0x7FF000000000)
-        return State(self.image.entry, regs, flags, {}, tuple(path),
+        return State(self.image.entry, regs, flags, CoWMemory(), tuple(path),
                      trace=[] if self.trace else None)
 
     def explore_concolic(self, goal: str = "hijack", extra_addr: int | None = None,
                          input_size: int = 64, max_paths: int = 2000):
-        """Model-guided concretisation: addresses (and any other operand that
-        must be concrete) are evaluated under a model; every explored path is
-        replayed from a fresh state, so a model change re-resolves addresses."""
+        """Model-guided concretisation: symbolic addresses and operands are
+        evaluated under the current model while recording the exact equality
+        constraint on the path and queueing the negation for later exploration."""
         t0 = time.perf_counter()
         self.concolic = True
         self.input_size = input_size
@@ -383,13 +426,14 @@ class SymbolicExecutor:
             if cons in seen:
                 continue
             seen.add(cons)
-            if not self.solver.solve(cons):
+            if not self.backend.check(cons):
                 continue
             paths += 1
             self.stats["paths"] = paths
-            self.model = defaultdict(int, self.blaster.env())
+            self.model = defaultdict(int, self.backend.model())
             self.branches = []
-            st = self._initial_state(cons)
+            self.branch_pcs = []
+            st = self._initial_state()
             kind, payload = self.run_state(st, goal, extra_addr)
             self.stats["states"] += 1
             if kind == "goal":
@@ -405,11 +449,40 @@ class SymbolicExecutor:
                     work.append(nxt)
         return {"found": False, "reason": "exhausted", "stats": self._stats(t0)}
 
+    def concolic_invert_seed(self, seed: bytes, max_inversions: int = 16) -> list[bytes]:
+        """Trace ``seed`` symbolically and solve negated branch conditions.
+
+        Used by the hybrid fuzzer (:mod:`sledge.hybrid`) to break past magic
+        checks and narrow branch guards that stall random mutation.
+        """
+        self.concolic = True
+        self.input_size = max(self.input_size, len(seed))
+        self._materialize_input(self.input_size)
+        self.model = defaultdict(int, {f"in_{i}": b for i, b in enumerate(seed)})
+        self.branches = []
+        self.branch_pcs = []
+        st = self._initial_state()
+        self.run_state(st, "reach", None)
+        generated: list[bytes] = []
+        seen_data: set[bytes] = {seed}
+        for prefix, other in reversed(self.branches):
+            if len(generated) >= max_inversions:
+                break
+            if self.backend.check(prefix + (other,)):
+                env = self.backend.model()
+                data = bytes(env.get(f"in_{i}", 0) & 0xFF for i in range(self.input_size))
+                if data not in seen_data:
+                    seen_data.add(data)
+                    generated.append(data)
+        return generated
+
     def _stats(self, t0):
         out = dict(self.stats)
-        out["solver"] = dict(self.solver.stats)
-        out["vars"] = self.solver.nvars
-        out["clauses"] = len(self.solver.clauses)
+        bstats = self.backend.stats()
+        out["backend"] = bstats["backend"]
+        out["solver"] = bstats["solver"]
+        out["vars"] = bstats["vars"]
+        out["clauses"] = bstats["clauses"]
         out["elapsed"] = round(time.perf_counter() - t0, 4)
         return out
 
@@ -417,12 +490,9 @@ class SymbolicExecutor:
         target: bv.BV = payload["target"]
         lit = payload.get("lit")
         constraints = st.path if lit is None else st.path + (lit,)
-        if not self.solver.solve(constraints):
+        if not self.backend.check(constraints):
             return None
-        if self.concolic and self.model is not None:
-            env = self.model
-        else:
-            env = self.blaster.env()
+        env = self.backend.model()
         nbytes = max(st.input_pos, payload.get("input_pos", 0))
         if self.concolic:
             nbytes = max(nbytes, self.input_size)
@@ -432,6 +502,9 @@ class SymbolicExecutor:
         if payload["kind"] == "execve":
             tv = 0
             verified = res.status == "execve"
+        elif payload["kind"] == "bug":
+            tv = payload.get("bug_addr", 0)
+            verified = res.status == "bug"
         else:
             tv = target.args[0] if target.op == "const" else bv.evaluate(target, env)
             hit = tv in cpu.visited
@@ -439,7 +512,7 @@ class SymbolicExecutor:
                 verified = hit or (res.status == "crash" and res.pc == tv)
             else:
                 verified = hit
-        return {
+        out = {
             "found": True,
             "goal": payload["kind"],
             "input": data,
@@ -450,11 +523,18 @@ class SymbolicExecutor:
             "concrete": {"status": res.status, "pc": res.pc, "steps": res.steps,
                          "stdout": res.stdout.decode("latin-1"),
                          "cause": res.cause,
-                         "visited_goal": (payload["kind"] == "execve"
+                         "visited_goal": (payload["kind"] in ("execve", "bug")
                                           or tv in cpu.visited)},
             "steps": st.steps,
             "stats": self._stats(t0),
         }
+        if payload["kind"] == "bug":
+            out["bug"] = {
+                "kind": payload.get("bug_kind", ""),
+                "addr": payload.get("bug_addr", 0),
+                "detail": payload.get("bug_detail", ""),
+            }
+        return out
 
     @staticmethod
     def _offsets(node) -> set[int]:
@@ -479,11 +559,31 @@ class SymbolicExecutor:
             if st.steps >= self.max_steps:
                 return ("limit", None)
             pc = st.rip
-            if not self.image.is_executable(pc):
-                return ("crash", {"pc": pc})
-            if goal == "reach" and pc == extra_addr:
+            if goal == "reach" and extra_addr is not None and pc == extra_addr:
                 return ("goal", {"kind": "reach", "target": _c(pc), "lit": None,
                                  "input_pos": st.input_pos})
+            if pc in self.extern_stubs:
+                if st.trace is not None:
+                    st.trace.append(pc)
+                st.steps += 1
+                try:
+                    stop = dispatch_symbolic(self, st, self.extern_stubs[pc], goal, extra_addr)
+                except MemorySafetyBug as bug:
+                    if goal == "bug":
+                        return ("goal", {"kind": "bug", "target": _c(pc), "lit": None,
+                                         "input_pos": st.input_pos,
+                                         "bug_kind": bug.kind, "bug_addr": bug.addr,
+                                         "bug_detail": bug.detail})
+                    return ("bug", {"pc": pc, "kind": bug.kind, "detail": bug.detail})
+                except Unsupported as exc:
+                    return ("unsupported", {"pc": pc, "why": str(exc)})
+                except (TypeError, ValueError, KeyError) as exc:
+                    return ("unsupported", {"pc": pc, "why": f"{type(exc).__name__}: {exc}"})
+                if stop is not None:
+                    return stop
+                continue
+            if not self.image.is_executable(pc):
+                return ("crash", {"pc": pc})
             if st.trace is not None:
                 st.trace.append(pc)
             try:
@@ -496,6 +596,13 @@ class SymbolicExecutor:
             st.steps += 1
             try:
                 stop = self._exec(st, insn, goal, extra_addr)
+            except MemorySafetyBug as bug:
+                if goal == "bug":
+                    return ("goal", {"kind": "bug", "target": _c(pc), "lit": None,
+                                     "input_pos": st.input_pos,
+                                     "bug_kind": bug.kind, "bug_addr": bug.addr,
+                                     "bug_detail": bug.detail})
+                return ("bug", {"pc": pc, "kind": bug.kind, "detail": bug.detail})
             except Unsupported as exc:
                 return ("unsupported", {"pc": pc, "why": str(exc)})
             except (TypeError, ValueError, KeyError) as exc:
@@ -514,11 +621,76 @@ class SymbolicExecutor:
             if outcome == "halt":
                 return ("halt", None)
             if outcome == "execve":
-                return self._execve_goal(st)
+                return self._execve_goal(st, goal)
             st.rip = nxt
             return None
-        if op == "mov":
+        if op in ("mov", "vmov"):
             self.write_op(st, insn.dst, insn, self.read_op(st, insn.src, insn))
+            st.rip = nxt
+            return None
+        if op == "vxor":
+            a = self.read_op(st, insn.dst, insn)
+            b = self.read_op(st, insn.src, insn)
+            self.write_op(st, insn.dst, insn, bv.b_xor(a, b))
+            st.rip = nxt
+            return None
+        if op == "xchg":
+            a = self.read_op(st, insn.dst, insn)
+            b = self.read_op(st, insn.src, insn)
+            self.write_op(st, insn.dst, insn, b)
+            self.write_op(st, insn.src, insn, a)
+            st.rip = nxt
+            return None
+        if op == "bswap":
+            a = self.read_op(st, insn.dst, insn)
+            nbytes = insn.dst.size
+            parts = [bv.b_extract(a, 8 * i + 7, 8 * i) for i in range(nbytes)]
+            res = parts[0]
+            for p in parts[1:]:
+                res = bv.b_concat(res, p)
+            self.write_op(st, insn.dst, insn, res)
+            st.rip = nxt
+            return None
+        if op == "bt":
+            a = self.read_op(st, insn.dst, insn)
+            idx = self.read_op(st, insn.src, insn)
+            w = insn.dst.size * 8
+            idx_w = bv.b_zext(idx, w) if idx.w < w else bv.b_extract(idx, w - 1, 0)
+            masked = bv.b_and(idx_w, bv.const(w - 1, w))
+            bit = bv.b_extract(bv.b_lshr(a, masked), 0, 0)
+            st.flags["cf"] = bit
+            st.rip = nxt
+            return None
+        if op in ("movsb", "rep_movsb"):
+            count = self._addr(st.regs[1], st) if op == "rep_movsb" else 1
+            if count > 0x4000:
+                raise Unsupported(f"oversized rep movsb ({count})")
+            src = self._addr(st.regs[6], st)
+            dst = self._addr(st.regs[7], st)
+            if count:
+                st.heap.check_access(src, count, is_write=False)
+                st.heap.check_access(dst, count, is_write=True)
+                for i in range(count):
+                    st.mem[dst + i] = self._read_mem(st, src + i, 1)
+                st.regs[6] = _c(src + count)
+                st.regs[7] = _c(dst + count)
+                if op == "rep_movsb":
+                    st.regs[1] = _c(0)
+            st.rip = nxt
+            return None
+        if op in ("stosb", "rep_stosb"):
+            count = self._addr(st.regs[1], st) if op == "rep_stosb" else 1
+            if count > 0x4000:
+                raise Unsupported(f"oversized rep stosb ({count})")
+            dst = self._addr(st.regs[7], st)
+            val = bv.b_extract(st.regs[0], 7, 0)
+            if count:
+                st.heap.check_access(dst, count, is_write=True)
+                for i in range(count):
+                    st.mem[dst + i] = val
+                st.regs[7] = _c(dst + count)
+                if op == "rep_stosb":
+                    st.regs[1] = _c(0)
             st.rip = nxt
             return None
         if op == "lea":
@@ -532,6 +704,8 @@ class SymbolicExecutor:
             if insn.src.index is not None:
                 value = bv.b_add(value, bv.b_mul(st.regs[insn.src.index],
                                                  _c(insn.src.scale)))
+            if insn.dst.size < 8:
+                value = bv.b_extract(value, insn.dst.size * 8 - 1, 0)
             self.write_op(st, insn.dst, insn, value)
             st.rip = nxt
             return None
@@ -596,15 +770,60 @@ class SymbolicExecutor:
             self.write_op(st, insn.dst, insn, res)
             st.rip = nxt
             return None
-        if op in ("shl", "shr", "sar"):
+        if op == "mul":
+            size = insn.dst.size
+            w = size * 8
+            a = self.read_reg(st, x86.Reg(0, size))
+            b = self.read_op(st, insn.dst, insn)
+            full = bv.b_mul(bv.b_zext(a, 2 * w), bv.b_zext(b, 2 * w))
+            lo = bv.b_extract(full, w - 1, 0)
+            hi = bv.b_extract(full, 2 * w - 1, w)
+            self.write_reg(st, x86.Reg(0, size), lo)
+            self.write_reg(st, x86.Reg(2, size), hi)
+            ovf = bv.b_ne(hi, bv.const(0, w))
+            st.flags["cf"] = ovf
+            st.flags["of"] = ovf
+            st.rip = nxt
+            return None
+        if op == "div":
+            size = insn.dst.size
+            w = size * 8
+            hi = self.read_reg(st, x86.Reg(2, size))
+            lo = self.read_reg(st, x86.Reg(0, size))
+            dividend = bv.b_concat(hi, lo)
+            divisor = bv.b_zext(self.read_op(st, insn.dst, insn), 2 * w)
+            q = bv.b_extract(bv.b_udiv(dividend, divisor), w - 1, 0)
+            r = bv.b_extract(bv.b_urem(dividend, divisor), w - 1, 0)
+            self.write_reg(st, x86.Reg(0, size), q)
+            self.write_reg(st, x86.Reg(2, size), r)
+            st.rip = nxt
+            return None
+        if op in ("shl", "shr", "sar", "rol", "ror"):
             size = insn.dst.size
             w = size * 8
             a = self.read_op(st, insn.dst, insn)
             count = self.read_op(st, insn.src, insn) if insn.src is not None else _c(1, 1)
             if count.op != "const":
-                raise Unsupported("symbolic shift count")
-            c = count.args[0] & (0x3F if size == 8 else 0x1F)
+                if self.model is not None:
+                    c_raw = self._addr(bv.b_zext(count, 64), st)
+                else:
+                    raise Unsupported("symbolic shift count")
+            else:
+                c_raw = count.args[0]
+            c = c_raw & (0x3F if size == 8 else 0x1F)
             if c == 0:
+                st.rip = nxt
+                return None
+            if op == "rol":
+                r = c & (w - 1)
+                res = bv.b_or(bv.b_shl(a, _c(r, size)), bv.b_lshr(a, _c(w - r, size))) if r else a
+                self.write_op(st, insn.dst, insn, res)
+                st.rip = nxt
+                return None
+            if op == "ror":
+                r = c & (w - 1)
+                res = bv.b_or(bv.b_lshr(a, _c(r, size)), bv.b_shl(a, _c(w - r, size))) if r else a
+                self.write_op(st, insn.dst, insn, res)
                 st.rip = nxt
                 return None
             if op == "shl":
@@ -655,9 +874,11 @@ class SymbolicExecutor:
                 return None
             if self.model is not None:          # concolic: follow the model
                 taken = bool(bv.evaluate(cond, self.model))
-                lit = self.blaster.lit_of(cond)
-                self.branches.append((st.path, -lit if taken else lit))
-                st.path = st.path + (lit if taken else -lit,)
+                tok = self.backend.encode(cond)
+                neg = self.backend.negate(tok)
+                self.branches.append((st.path, neg if taken else tok))
+                self.branch_pcs.append(insn.addr)
+                st.path = st.path + (tok if taken else neg,)
                 st.rip = insn.target if taken else nxt
                 return None
             return ("fork", self.fork(st, cond, insn.target, nxt))
@@ -712,19 +933,24 @@ class SymbolicExecutor:
             return ("crash", {"pc": insn.addr})
         raise Unsupported(f"instruction {op}")
 
+    def _execve_goal(self, st: State, goal: str):
+        if goal == "execve":
+            return ("goal", {"kind": "execve", "target": _c(st.rip), "lit": None,
+                             "input_pos": st.input_pos})
+        return ("halt", None)
+
     def _hijack(self, st: State, target: bv.BV, goal, extra_addr, input_pos):
         if goal != "hijack":
             return ("crash", {"pc": 0})
         if extra_addr is not None:
-            lit = self.blaster.lit_of(bv.b_eq(target, _c(extra_addr)))
+            tok = self.backend.encode(bv.b_eq(target, _c(extra_addr)))
         else:
-            # materialise the target's variables so the model covers them
-            self.blaster.bits_of(target)
-            lit = None
-        constraints = st.path if lit is None else st.path + (lit,)
-        if not self.solver.solve(constraints):
+            self.backend.materialize(target)
+            tok = None
+        constraints = st.path if tok is None else st.path + (tok,)
+        if not self.backend.check(constraints):
             return ("dead", None)
         if self.concolic:
-            self.model = defaultdict(int, self.blaster.env())
-        return ("goal", {"kind": "hijack", "target": target, "lit": lit,
+            self.model = defaultdict(int, self.backend.model())
+        return ("goal", {"kind": "hijack", "target": target, "lit": tok,
                          "input_pos": input_pos})

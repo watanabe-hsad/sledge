@@ -12,6 +12,7 @@ LC_SYMTAB = 0x2
 LC_UNIXTHREAD = 0x5
 LC_MAIN = 0x80000028
 CPU_TYPE_X86_64 = 0x01000007
+CPU_TYPE_ARM64 = 0x0100000C
 MH_MAGIC_64 = 0xFEEDFACF
 VM_PROT_EXECUTE = 0x4
 VM_PROT_WRITE = 0x2
@@ -57,6 +58,8 @@ class Section:
 
 
 class MachO:
+    abi = "macho"
+
     def __init__(self, path: str):
         self.path = path
         with open(path, "rb") as fh:
@@ -64,6 +67,7 @@ class MachO:
         self.segments: list[Segment] = []
         self.symbols: dict[str, int] = {}
         self.entry: int | None = None
+        self.arch: str = "x86_64"
         self._parse()
 
     # ------------------------------------------------------------------ parse
@@ -76,8 +80,12 @@ class MachO:
             raise MachOError(f"not a 64-bit Mach-O (magic {magic:#x})")
         cputype, _cpusub, _filetype, ncmds, _sizeofcmds, _flags, _res = \
             struct.unpack_from("<iiIIIII", data, 4)
-        if cputype != CPU_TYPE_X86_64:
-            raise MachOError(f"expected x86_64, cputype={cputype:#x}")
+        if cputype == CPU_TYPE_X86_64:
+            self.arch = "x86_64"
+        elif cputype == CPU_TYPE_ARM64:
+            self.arch = "arm64"
+        else:
+            raise MachOError(f"expected x86_64 or arm64, cputype={cputype:#x}")
         off = 32
         symtab = None
         thread_entry = None

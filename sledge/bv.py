@@ -169,6 +169,10 @@ def b_add(a: BV, b: BV) -> BV:
         return a
     if is_const(a) and cval(a) == 0:
         return b
+    if is_const(a) and not is_const(b):
+        a, b = b, a
+    if is_const(b) and a.op == "add" and is_const(a.args[1]):
+        return b_add(a.args[0], const(cval(a.args[1]) + cval(b), a.w))
     return _fold("add", (a, b), a.w, (a, b))
 
 
@@ -178,6 +182,14 @@ def b_sub(a: BV, b: BV) -> BV:
         return a
     if a is b:
         return const(0, a.w)
+    if a.op == "add" and a.args[0] is b:
+        return a.args[1]
+    if a.op == "sub" and a.args[0] is b and is_const(a.args[1]):
+        return const(-cval(a.args[1]), a.w)
+    if is_const(b) and a.op == "add" and is_const(a.args[1]):
+        return b_add(a.args[0], const(cval(a.args[1]) - cval(b), a.w))
+    if is_const(b) and a.op == "sub" and is_const(a.args[1]):
+        return b_sub(a.args[0], const(cval(a.args[1]) + cval(b), a.w))
     return _fold("sub", (a, b), a.w, (a, b))
 
 

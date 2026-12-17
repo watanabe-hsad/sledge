@@ -16,12 +16,17 @@ import heapq
 
 
 class Solver:
-    """Deterministic CDCL SAT solver."""
+    """Deterministic CDCL SAT solver with 2WL, 1-UIP, LBD reduction, and assumptions."""
+
+    RESTART_BASE = 64
+    REDUCE_INTERVAL = 2000
 
     def __init__(self, var_decay: float = 0.95):
         self.var_decay = var_decay
         self.nvars = 0
-        self.clauses: list[list[int]] = []
+        self.clauses: list[list[int] | None] = []
+        self.is_learnt: list[bool] = []
+        self.lbd: list[int] = []
         self.watches: list[list[int]] = [[], []]  # two slots per variable
         self.value: list[int] = [0]      # 1 true, -1 false, 0 unassigned
         self.level: list[int] = [0]
@@ -29,7 +34,9 @@ class Solver:
         self.activity: list[float] = [0.0]
         self.phase: list[bool] = [False]
         self.seen: list[int] = [0]
+        self.lbd_seen: list[int] = [0]
         self.stamp = 0
+        self.lbd_stamp = 0
         self.trail: list[int] = []
         self.trail_lim: list[int] = []
         self.qhead = 0
@@ -37,12 +44,15 @@ class Solver:
         self.ok = True
         self.model: list[int] | None = None
         self.var_inc = 1.0
+        self.learnt_count = 0
+        self._next_reduce = self.REDUCE_INTERVAL
         self.stats = {
             "conflicts": 0,
             "decisions": 0,
             "propagations": 0,
             "restarts": 0,
             "solve_calls": 0,
+            "reductions": 0,
         }
 
     # ------------------------------------------------------------- variables
@@ -110,6 +120,8 @@ class Solver:
             return True
         ci = len(self.clauses)
         self.clauses.append(out)
+        self.is_learnt.append(False)
+        self.lbd.append(0)
         self.watches[self.lit_index(out[0])].append(ci)
         self.watches[self.lit_index(out[1])].append(ci)
         return True
@@ -120,13 +132,56 @@ class Solver:
                 return False
         return True
 
-    def _add_learnt(self, learnt: list[int]) -> int:
+    def _compute_lbd(self, clause: list[int]) -> int:
+        """Literal Block Distance: number of distinct decision levels in clause."""
+        self.lbd_stamp += 1
+        st = self.lbd_stamp
+        lbd_seen = self.lbd_seen
+        levels = self.level
+        needed = len(self.trail_lim) + 2
+        if len(lbd_seen) < needed:
+            lbd_seen.extend([0] * (needed - len(lbd_seen)))
+        score = 0
+        for lit in clause:
+            lvl = levels[lit if lit > 0 else -lit]
+            if lbd_seen[lvl] != st:
+                lbd_seen[lvl] = st
+                score += 1
+        return score
+
+    def _add_learnt(self, learnt: list[int], glue: int) -> int:
         ci = len(self.clauses)
         self.clauses.append(learnt)
+        self.is_learnt.append(True)
+        self.lbd.append(glue)
+        self.learnt_count += 1
         if len(learnt) > 1:
             self.watches[self.lit_index(learnt[0])].append(ci)
             self.watches[self.lit_index(learnt[1])].append(ci)
         return ci
+
+    def _reduce_db(self) -> None:
+        """Evict low-utility (high-LBD) learned clauses not locked as reasons."""
+        locked = set(r for r in self.reason if r is not None)
+        candidates = [
+            (self.lbd[ci], len(c), ci)
+            for ci, c in enumerate(self.clauses)
+            if c is not None and self.is_learnt[ci] and len(c) > 2
+            and self.lbd[ci] > 2 and ci not in locked
+        ]
+        if len(candidates) < 64:
+            return
+        candidates.sort(reverse=True)
+        drop_n = len(candidates) // 2
+        for _, _, ci in candidates[:drop_n]:
+            self.clauses[ci] = None
+            self.learnt_count -= 1
+        # compact watch lists from deleted entries
+        clauses = self.clauses
+        for ws in self.watches:
+            if ws:
+                ws[:] = [ci for ci in ws if clauses[ci] is not None]
+        self.stats["reductions"] += 1
 
     # ------------------------------------------------------------ assignment
     def enqueue(self, lit: int, reason: int | None) -> bool:
@@ -159,6 +214,8 @@ class Solver:
                 ci = ws[i]
                 i += 1
                 c = clauses[ci]
+                if c is None:
+                    continue
                 if c[0] == fl:
                     c[0], c[1] = c[1], c[0]
                 if c[1] != fl:      # stale entry, keep it
@@ -265,11 +322,20 @@ class Solver:
                 break
             c = self.clauses[r]
         learnt[0] = -p
+        # Preserve the 2-watched-literal invariant: swap a literal from the
+        # highest backjump decision level into learnt[1].
         bt = 0
-        for q in learnt[1:]:
-            lvl = self.level[q if q > 0 else -q]
-            if lvl > bt:
-                bt = lvl
+        if len(learnt) > 1:
+            best_idx = 1
+            bt = self.level[learnt[1] if learnt[1] > 0 else -learnt[1]]
+            for idx_q in range(2, len(learnt)):
+                q = learnt[idx_q]
+                lvl = self.level[q if q > 0 else -q]
+                if lvl > bt:
+                    bt = lvl
+                    best_idx = idx_q
+            if best_idx != 1:
+                learnt[1], learnt[best_idx] = learnt[best_idx], learnt[1]
         for q in learnt:
             self._bump(q if q > 0 else -q)
         return learnt, bt
@@ -324,9 +390,13 @@ class Solver:
                     self.ok = False
                     return False
                 learnt, bt = self.analyze(confl)
+                glue = self._compute_lbd(learnt)
                 self.cancel_until(bt)
-                ci = self._add_learnt(learnt)
+                ci = self._add_learnt(learnt, glue)
                 self.enqueue(learnt[0], ci if len(learnt) > 1 else None)
+                if self.stats["conflicts"] >= self._next_reduce:
+                    self._next_reduce = self.stats["conflicts"] + self.REDUCE_INTERVAL
+                    self._reduce_db()
                 continue
             if len(self.trail_lim) < nassum:
                 a = assumptions[len(self.trail_lim)]
@@ -354,8 +424,6 @@ class Solver:
             self.stats["decisions"] += 1
             self.trail_lim.append(len(self.trail))
             self.enqueue(lit, None)
-
-    RESTART_BASE = 64
 
     # ---------------------------------------------------------------- helpers
     def model_value(self, lit: int) -> bool:

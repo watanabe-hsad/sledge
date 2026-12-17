@@ -1,0 +1,282 @@
+"""Zero-dependency Model Context Protocol (MCP) server for Sledge (JSON-RPC 2.0 over stdio).
+
+Exposes Sledge's deterministic binary analysis, Micro-IR summarization,
+symbolic/hybrid execution, input minimization, and HTML report generation as
+standard MCP tools so AI agents can verify hypotheses against concrete execution
+instead of guessing.
+
+Run via: ``python3 -m sledge mcp``
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+
+from . import __version__, arm64, ir, lift_x86, x86
+from .cpu import CPU
+from .hybrid import HybridEngine
+from .loader import load
+from .minimize import minimize_input
+from .report import generate_html_report
+from .sym import SymbolicExecutor
+
+PROTOCOL_VERSION = "2024-11-05"
+
+TOOLS = [
+    {
+        "name": "sledge_info",
+        "description": "Inspect an x86-64 or ARM64 Mach-O/ELF binary: architecture, entry point, PIE base, segments, dynamic GOT imports, and symbols.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"binary": {"type": "string", "description": "Path to binary"}},
+            "required": ["binary"],
+        },
+    },
+    {
+        "name": "sledge_disasm",
+        "description": "Disassemble x86-64 or ARM64 instructions starting at a symbol or hex address.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": {"type": "string"},
+                "start": {"type": "string", "description": "Optional symbol or hex address"},
+                "max_bytes": {"type": "integer", "default": 128},
+            },
+            "required": ["binary"],
+        },
+    },
+    {
+        "name": "sledge_ir",
+        "description": "Lift an x86-64 basic block to Sledge Micro-IR and compute its algebraic register/stack-delta summary.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": {"type": "string"},
+                "start": {"type": "string", "description": "Optional symbol or hex address (default: entry)"},
+                "max_insns": {"type": "integer", "default": 32},
+            },
+            "required": ["binary"],
+        },
+    },
+    {
+        "name": "sledge_run",
+        "description": "Run verified symbolic, concolic, or Driller-style hybrid analysis on an x86-64 or ARM64 binary.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": {"type": "string"},
+                "goal": {"type": "string", "default": "reach:win",
+                         "description": "reach:SYM | hijack | hijack:SYM | bug | execve"},
+                "engine": {"type": "string", "enum": ["sym", "concolic", "hybrid"], "default": "sym"},
+                "backend": {"type": "string", "enum": ["cdcl", "z3", "auto"], "default": "cdcl"},
+                "input_size": {"type": "integer", "default": 64},
+            },
+            "required": ["binary"],
+        },
+    },
+    {
+        "name": "sledge_minimize",
+        "description": "Minimize a hex input with Delta Debugging and attribute each essential byte's role (control / branch_guard / data).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": {"type": "string"},
+                "input_hex": {"type": "string", "description": "Hex-encoded candidate input"},
+                "goal": {"type": "string", "default": "reach:win"},
+            },
+            "required": ["binary", "input_hex"],
+        },
+    },
+    {
+        "name": "sledge_report",
+        "description": "Analyze a binary and write a self-contained interactive HTML report (CFG, byte heatmap, IR, Shadow Heap).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": {"type": "string"},
+                "output": {"type": "string", "description": "Output HTML file path"},
+                "goal": {"type": "string", "default": "reach:win"},
+                "engine": {"type": "string", "enum": ["sym", "concolic", "hybrid"], "default": "sym"},
+                "input_size": {"type": "integer", "default": 64},
+            },
+            "required": ["binary", "output"],
+        },
+    },
+]
+
+
+def _resolve(image, spec: str) -> int:
+    try:
+        return int(spec, 0)
+    except ValueError:
+        return image.symbol(spec)
+
+
+def _parse_goal(image, spec: str):
+    if spec in ("bug", "execve", "hijack"):
+        return spec, None
+    if spec.startswith("hijack:"):
+        return "hijack", _resolve(image, spec.split(":", 1)[1])
+    if spec.startswith("reach:"):
+        return "reach", _resolve(image, spec.split(":", 1)[1])
+    raise ValueError(f"invalid goal: {spec!r}")
+
+
+def _call_tool(name: str, args: dict) -> dict:
+    if name == "sledge_info":
+        img = load(args["binary"])
+        return {
+            "path": img.path,
+            "arch": getattr(img, "arch", "x86_64"),
+            "abi": getattr(img, "abi", "macho"),
+            "entry": hex(img.entry),
+            "is_pie": getattr(img, "is_pie", False),
+            "pie_base": hex(getattr(img, "pie_base", 0)),
+            "imports": {k: hex(v) for k, v in getattr(img, "stub_for", {}).items()},
+            "symbols": {k: hex(v) for k, v in sorted(img.symbols.items(), key=lambda kv: kv[1])},
+        }
+
+    if name == "sledge_disasm":
+        img = load(args["binary"])
+        sec = img.text_section()
+        start = _resolve(img, args["start"]) if args.get("start") else sec.addr
+        stop = min(sec.addr + sec.size, start + int(args.get("max_bytes", 128)))
+        mem = CPU(img).mem
+        lines = (arm64.disasm(mem, start, stop)
+                 if getattr(img, "arch", "x86_64") == "arm64"
+                 else x86.disasm(mem, start, stop))
+        return {"arch": getattr(img, "arch", "x86_64"), "start": hex(start), "lines": lines}
+
+    if name == "sledge_ir":
+        img = load(args["binary"])
+        if getattr(img, "arch", "x86_64") != "x86_64":
+            return {"error": "Micro-IR lifter currently supports x86_64 binaries"}
+        start = _resolve(img, args["start"]) if args.get("start") else img.entry
+        insns, stmts = lift_x86.lift_block(CPU(img).mem, start,
+                                           max_insns=int(args.get("max_insns", 32)))
+        summary = ir.summarize_block(stmts)
+        return {
+            "start": hex(start),
+            "insns": [repr(i) for i in insns],
+            "ir": [str(s) for s in stmts],
+            "terminator": summary["terminator"],
+            "delta_rsp": summary["delta_rsp"],
+            "writes": {k: str(v) for k, v in summary["writes"].items()},
+        }
+
+    if name == "sledge_run":
+        img = load(args["binary"])
+        kind, addr = _parse_goal(img, args.get("goal", "reach:win"))
+        engine = args.get("engine", "sym")
+        backend = args.get("backend", "cdcl")
+        inp_sz = int(args.get("input_size", 64))
+        if engine == "hybrid":
+            res = HybridEngine(img, input_size=inp_sz, backend=backend).explore(kind, addr)
+        else:
+            ex = SymbolicExecutor(img, input_size=inp_sz, backend=backend)
+            res = (ex.explore_concolic(kind, addr, input_size=inp_sz)
+                   if engine == "concolic" else ex.explore(kind, addr))
+        out = dict(res)
+        out.pop("input", None)
+        return out
+
+    if name == "sledge_minimize":
+        img = load(args["binary"])
+        kind, addr = _parse_goal(img, args.get("goal", "reach:win"))
+        data = bytes.fromhex(args["input_hex"])
+        res = minimize_input(img, data, kind, addr)
+        out = dict(res)
+        out.pop("minimal_input", None)
+        return out
+
+    if name == "sledge_report":
+        img = load(args["binary"])
+        kind, addr = _parse_goal(img, args.get("goal", "reach:win"))
+        engine = args.get("engine", "sym")
+        inp_sz = int(args.get("input_size", 64))
+        if engine == "hybrid":
+            res = HybridEngine(img, input_size=inp_sz).explore(kind, addr)
+        else:
+            ex = SymbolicExecutor(img, input_size=inp_sz)
+            res = (ex.explore_concolic(kind, addr, input_size=inp_sz)
+                   if engine == "concolic" else ex.explore(kind, addr))
+        html_doc = generate_html_report(img, res, kind, addr, engine=engine)
+        with open(args["output"], "w", encoding="utf-8") as fh:
+            fh.write(html_doc)
+        return {
+            "output": args["output"],
+            "bytes_written": len(html_doc),
+            "found": bool(res.get("found")),
+            "verified": bool(res.get("verified")),
+        }
+
+    raise KeyError(f"unknown tool {name!r}")
+
+
+def handle_request(req: dict) -> dict | None:
+    """Process one JSON-RPC 2.0 MCP message and return a response dict (or None for notifications)."""
+    method = req.get("method", "")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+
+    if method == "notifications/initialized" or req_id is None:
+        return None
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "sledge", "version": __version__},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        tname = params.get("name", "")
+        targs = params.get("arguments") or {}
+        try:
+            payload = _call_tool(tname, targs)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload, indent=2, default=str)}],
+                    "isError": False,
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": f"error: {exc}"}],
+                    "isError": True,
+                },
+            }
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def serve_stdio() -> int:
+    """Run the JSON-RPC 2.0 MCP server loop over stdin/stdout."""
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        resp = handle_request(req)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+    return 0

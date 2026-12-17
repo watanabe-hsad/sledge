@@ -1,239 +1,229 @@
 # Sledge
 
 [![tests](https://github.com/watanabe-hsad/sledge/actions/workflows/ci.yml/badge.svg)](https://github.com/watanabe-hsad/sledge/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Arch: x86-64 & ARM64](https://img.shields.io/badge/arch-x86--64%20%7C%20ARM64-purple.svg)](#dual-architecture-support)
+[![Zero Required Dependencies](https://img.shields.io/badge/dependencies-zero%20required-brightgreen.svg)](#pluggable-solver-backends)
+[![MCP Ready](https://img.shields.io/badge/MCP-stdio%20server-orange.svg)](#mcp-server-for-ai-agents)
+[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
 
 **English** | [中文](README.zh-CN.md)
 
-**Symbolic execution and exploit synthesis for real x86-64 binaries — Mach-O and
-static ELF, built from scratch.** Its own Mach-O/ELF loaders, x86-64 decoder,
-CPU interpreter, bit-blaster and CDCL SAT solver. No capstone, no unicorn, no
-angr, no z3.
+**Auditable dual-architecture (`x86-64` & `ARM64`) symbolic, concolic, and hybrid binary analysis for real Mach-O and ELF binaries (static & PIE/dynamic) — built from scratch in pure Python.**
 
-Point it at a compiled vulnerable program and it returns the exact bytes that
-take over the saved return address or a function pointer. Then it replays those
-bytes on the real CPU — the binary prints its own flag, or spawns a shell.
+Sledge pairs a compact, zero-dependency execution stack (Mach-O & static/PIE ELF64 loader, x86-64 & AArch64 decoders, unified Micro-IR lifter, Copy-on-Write paged memory, Shadow Heap memory-safety checker, coverage-guided fuzzer, Delta Debugging minimizer, interactive HTML reporter, MCP server, Tseitin bit-blaster, and CDCL SAT solver) with **independent hardware & concrete verification oracles** so no result is ever accepted without proof.
 
-```
-$ python3 -m sledge run targets/bin/stack_smash --goal hijack:win
-[+] PATH FOUND: control-flow hijack -> rip = 0x1000002d0 (win)
-    input      : 3f000000000000000000000000000000000000000000000000d00200000100...
-    controlled : input bytes [25, 26, 27, 28, 29, 30, 31, 32]
-    verified   : yes -- concrete x86-64 run executed 0x1000002d0
-    stdout     : 'FLAG{x64_owned}\n'
-    cost       : 65 states, 64 forks, 128 feasibility queries, 0 conflicts, 0.04s
-```
+---
 
-```
-$ python3 -m sledge run targets/linux/bin/getit_port --goal hijack:give_shell \
-      --engine concolic --input-size 64
-[+] PATH FOUND: control-flow hijack -> rip = 0x401000 (give_shell)
-    input      : 000000000000000000000000000000000000000000000000000000000000000000...
-    controlled : input bytes [40, 41, 42, 43, 44, 45, 46, 47]
-    verified   : yes -- concrete x86-64 run execve syscall reached
-    cost       : 1 states, 0 forks, 0 feasibility queries, 0 conflicts, 0.03s
-```
+## Highlights
 
-## Results
+- **Dual-Architecture (`x86-64` + Native `ARM64` / AArch64)**: transparently loads, disassembles, simulates, and symbolically/hybrid-explores both x86-64 and ARM64 binaries — including native Apple Silicon differential verification with zero emulation overhead.
+- **Three Exploration Engines**: fork-based symbolic execution (`--engine sym`), sound model-guided concolic execution (`--engine concolic`), and Driller-style **coverage-guided fuzzing + targeted concolic drilling** (`--engine hybrid`).
+- **Real Binary Formats**: 64-bit Mach-O (`x86_64` & `arm64`), static ELF64 (`ET_EXEC`), and **PIE/dynamic ELF64 (`ET_DYN`)** with `.dynsym`/`.rela.plt` relocation and synthetic PLT/GOT stub binding.
+- **Shadow Heap & Libc Semantic Models**: models `malloc`/`calloc`/`realloc`/`free`, string/memory routines, and TLS `fs:0x28` stack canaries to catch real **heap OOB, UAF, double-free, and stack-canary corruption** (`--goal bug`).
+- **Unified Micro-IR**: lifts x86-64 basic blocks into orthogonal bit-vector IR with algebraic register/stack-delta summarization (`sledge ir --summary`).
+- **Pluggable Constraint Solver**: deterministic built-in CDCL SAT solver (2-watched-literals with `learnt[1]` invariant, 1-UIP, LBD clause reduction, VSIDS, Luby restarts, incremental assumptions) plus an optional **Z3 SMT backend** (`--backend auto|cdcl|z3`).
+- **Input Minimization, Visual Reports & MCP Server**: built-in Delta Debugging + per-byte role attribution (`sledge minimize`), offline interactive HTML CFG & byte-heatmap reports (`sledge report`), and a zero-dependency JSON-RPC 2.0 **MCP server** (`sledge mcp`).
 
-| target | format | type | engine | goal | cost | native proof |
-|---|---|---|---|---|---|---|
-| `stack_smash` (-O0) | Mach-O | unguarded stack copy | fork | `hijack:win` | 65 states / 0.04 s | `FLAG{x64_owned}` |
-| `stack_smash_O1` | Mach-O | -O1 partial overwrite | fork | `hijack:win` | 85 states / 0.15 s | `FLAG{x64_owned}` |
-| `dispatch` | Mach-O | function pointer overflow | fork | `hijack:win` | 65 states / 0.04 s | `FLAG{x64_dispatch}` |
-| `license` | Mach-O | 32-bit hash check | fork | `reach:win` | 2 states / 0.006 s | `FLAG{x64_cracked}` |
-| `pointer_call` | ELF | call through symbolic address | **concolic** | `hijack:win` | 1 path / 0.002 s | `FLAG{symaddr}` |
-| `getit_port` | ELF | CSAW 2018 `get_it` | **concolic** | `hijack:give_shell` | 1 path / 0.02 s | shell → `PWNED` |
-| `mul_overflow` | ELF | check on `n`, copy of `4*n` | fork | `hijack:win` | 118 states / 0.04 s | `FLAG{mul_overflow}` |
-| `heap_overflow` | ELF | adjacent-object overflow | fork | `hijack:win` | 1 state / 0.001 s | `FLAG{heap_overflow}` |
-| `rop_only` | ELF | no `win`, ROP → `execve` | **rop** | `rop` | offset 72 / 9 words | shell → `PWNED` |
+---
 
-`python3 bench/run.py` runs the whole corpus (including a deliberate
-fork-engine refusal) and writes [`bench/RESULTS.md`](bench/RESULTS.md).
+## Quick Demos
 
-Random search (`sledge fuzz`) against the same binaries: 20,000 inputs per
-target, **0** goal hits. It crashes the stack overflow 12,213 times and never
-turns that into a controlled jump.
+### 1. Native Apple Silicon ARM64 Hybrid Execution & Hardware Differential Verification
 
-## Symbolic addresses
+```console
+$ python3 -m sledge run targets/arm64/bin/license_arm64 --goal reach:win --engine hybrid --input-size 16
+[+] PATH FOUND: reach 0x100000480 (win)
+    input      : 79de3f5a000000000000000000000000
+    verified   : yes -- concrete arm64 run executed 0x100000480
+    stdout     : 'FLAG{arm64_cracked}\n'
+    cost       : 203 fuzz execs, 81 edges, 1 concolic drills, 0.497s
 
-The fork engine only executes paths whose memory addresses are concrete; a
-load like `*(void **)(payload + off)` with symbolic `off` aborts the path. That
-is the honest boundary of a bit-vector-only engine.
-
-Sledge adds a **concolic engine** for exactly this case. Execution still tracks
-64-bit bit-vectors, but every operand that must be concrete (load/store
-address, syscall argument, shift count) is evaluated under a model of the input.
-When a path ends, the model is refined by solving, and the whole path is
-**re-executed from a fresh state** — so a model change re-resolves every address.
-
-```
-$ python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --input-size 72
-[-] no path found (exhausted)          # fork engine: symbolic address
-    states=1 forks=0 clauses=0 elapsed=0.1s
-
-$ python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win \
-      --engine concolic --input-size 72
-[+] PATH FOUND: control-flow hijack -> rip = 0x401028 (win)
-    controlled : input bytes [8, 9, 10, 11, 12, 13, 14, 15]
-    verified   : yes -- concrete x86-64 run executed 0x401028
-    stdout     : 'FLAG{symaddr}\n'
+$ python3 -m sledge diff targets/arm64/bin/license_arm64 --trials 30
+[=] differential: 30/30 agree (0 native timeouts skipped)
 ```
 
-Soundness is enforced the same way as everywhere else: the model is replayed on
-the concrete interpreter (and natively) before anything is reported. This is
-concolic concretisation, not array theory — the limits section says so.
+### 2. Delta Debugging Minimization & Per-Byte Role Attribution (`sledge minimize`)
 
-## ROP synthesis: no `win` function
+Strips noise bytes in `O(k log n)` concrete replays and tags every essential byte as `branch_guard`, `control`, or `data`:
 
-When the binary has no convenient target, Sledge builds the chain itself:
-
-```
-$ python3 -m sledge rop targets/linux/bin/rop_only
-[+] ROP chain -> execve("/bin/sh"): rip offset 72
-    0x1001240  g_pop_rdi
-    0x1000190  g_binsh
-    0x1001242  g_pop_rsi
-    0x10022f0  g_argv
-    0x1001244  g_pop_rdx
-    0x0
-    0x1001246  g_pop_rax
-    0x3b
-    0x1001248  g_syscall
-    verified   : yes -- concrete execve (rax=59)
+```console
+$ python3 -m sledge minimize targets/bin/stack_smash --goal hijack:win
+[+] minimized  : 64 B -> 30 B (trimmed 34 B, zeroed 0 B, 55 replays)
+    minimal_hex: 3f000000000000000000000000000000000000000000000000d002000001
+    verified   : yes
+      byte[ 0] = 0x3f ('?')  role=branch_guard
+      byte[25] = 0xd0 ('.')  role=control
+      byte[26] = 0x02 ('.')  role=control
+      byte[27] = 0x00 ('.')  role=control
+      byte[28] = 0x00 ('.')  role=control
+      byte[29] = 0x01 ('.')  role=control
 ```
 
-1. **Gadgets** are discovered by decoding from every byte offset of executable
-   segments with the engine's own decoder (gadgets start mid-instruction).
-2. **The overwrite offset** comes from symbolic execution: the engine reports
-   exactly which input bytes land on the saved RIP (72 here).
-3. The chain is laid out, replayed on the concrete interpreter, and checked for
-   `execve` with `rax=59` and `rdi -> "/bin/sh"`. `sledge rop --native` then runs
-   the same payload on the real CPU; the shell executes `echo PWNED`.
+### 3. Unified Micro-IR Lifting & Algebraic Block Summary (`sledge ir`)
 
-## Real CTF: CSAW 2018 Quals `get_it`
-
-`challenges/csaw2018_getit/` contains the published challenge source: a 32-byte
-`gets()` buffer in `main`, and `give_shell()` which runs `system("/bin/sh")`.
-The original binary is a **dynamically linked glibc executable**, which this
-loader deliberately refuses (no dyld/ld.so, no libc). So the unchanged source is
-linked against `runtime.c`, a freestanding `_start`/`gets`/`puts`/`system`
-implemented with raw Linux syscalls only.
-
+```console
+$ python3 -m sledge ir targets/bin/license --start win --summary
+; block 0x1000003b0 (7 insns -> 10 IR stmts)
+;   0x1000003b0: push       rbp
+;   0x1000003b1: mov        rbp rsp
+;   0x1000003b4: mov        edi 0x2000004
+;   0x1000003b9: mov        esi 0x1
+;   0x1000003be: lea        rdx qword [rip+0x2b]
+;   0x1000003c5: mov        ecx 0x12
+;   0x1000003ca: call       0x100000360
+  store64((sub rsp:64, 0x8:64)) = rbp:64
+  rsp = (sub rsp:64, 0x8:64)
+  rbp = rsp:64
+  rdi = zext64(0x2000004:32)
+  rsi = zext64(0x1:32)
+  rdx = (add 0x2b:64, 0x1000003c5:64)
+  rcx = zext64(0x12:32)
+  store64((sub rsp:64, 0x8:64)) = 0x1000003cf:64
+  rsp = (sub rsp:64, 0x8:64)
+  call 0x100000360:64 (ret=0x1000003cf)
+; summary: terminator=call delta_rsp=-16
+;   rcx <- 0x12
+;   rdx <- 0x1000003f0
+;   rsp <- (rsp - 0x10)
+;   rbp <- (rsp - 0x8)
+;   rsi <- 0x1
+;   rdi <- 0x2000004
 ```
-$ python3 -m sledge run targets/linux/bin/getit_port --goal hijack:give_shell \
-      --engine concolic --input-size 64
-[+] PATH FOUND: control-flow hijack -> rip = 0x401000 (give_shell)
-    controlled : input bytes [40, 41, 42, 43, 44, 45, 46, 47]
-    verified   : yes -- concrete x86-64 run execve syscall reached
+
+### 4. Interactive HTML Visual Report (`sledge report`) & PIE Shadow Heap Audit
+
+```console
+$ python3 -m sledge report targets/bin/license --goal reach:win --engine hybrid --out report.html
+[+] HTML report written to report.html (found=True, verified=True)
 ```
 
-The engine discovers the 32+8 offset itself. Replaying the same payload on the
-real binary (Docker, x86-64) spawns the shell and executes the rest of stdin:
+Generates a self-contained dark-mode HTML file containing:
+- Clickable **Input Byte-Attribution Heatmap** (`control` / `branch_guard` / `data` / `pad`)
+- Interactive **SVG Control-Flow Graph (CFG)** of executed basic blocks with click-to-inspect disassembly
+- Lifted **Micro-IR & algebraic block summary**
+- **Shadow Heap audit table** (`LIVE`/`FREED` chunks and exact OOB/UAF/double-free violation details)
 
-```
-$ cat payload.bin; echo 'echo PWNED' | docker run --rm -i --platform linux/amd64 \
-    -v $PWD:/w:ro -w /w alpine:3.20 ./getit_port
-Do you understand gets?
-PWNED
-```
+---
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    BIN["Mach-O · static ELF"] --> L["loader<br/>segments · symbols"]
-    L --> D["x86-64 decoder<br/>ModRM/SIB/REX/rip-rel"]
-    D --> C["concrete interpreter<br/>bit-exact flags · syscalls"]
-    D --> S["symbolic engine<br/>64-bit bit-vectors"]
-    S --> F["fork explorer<br/>feasibility pruning"]
-    S --> CO["concolic explorer<br/>model-guided addresses"]
-    F --> BB["bit-blaster → CDCL solver"]
-    CO --> BB
-    BB -->|model| I["input bytes"]
+    BIN["Mach-O (x86-64 / ARM64)<br/>Static & PIE/Dynamic ELF64"] --> L["Loader<br/>Segments · Relocs · GOT Stubs"]
+    L --> D["Dual-Arch Decoders<br/>x86-64 (XMM/fs:) · ARM64 (AArch64)"]
+    D --> IR["Micro-IR Lifter<br/>lift_x86 · summarize_block"]
+    D --> C["Concrete CPU<br/>Bit-Exact Flags · Edge Cov · CMP Log"]
+    D --> S["Symbolic / Concolic Core<br/>64-bit BV · CoW Paged Memory"]
+    C <--> H["Hybrid Engine (Driller)<br/>Coverage Fuzzer <-> Concolic Drill"]
+    S <--> H
+    C --> M["Shadow Heap & Libc Models<br/>OOB · UAF · Double-Free · Canary"]
+    S --> M
+    S --> SB["SolverBackend<br/>Builtin CDCL (2WL+LBD) | Z3"]
+    SB -->|Model| I["Candidate Input"]
     I --> C
-    C -->|"executed target / execve"| P["verified proof"]
-    C -. "differential fuzz" .-> R["real CPU (Rosetta / Linux)"]
-    D -. "boundary oracle" .-> O["objdump / llvm-objdump"]
+    C -->|"Verified Replay"| P["Minimizer · HTML Report · MCP Server"]
+    C -. "Differential Oracle" .-> R["Real CPU (Apple Silicon / Rosetta / Linux)"]
+    D -. "Boundary Oracle" .-> O["objdump / llvm-objdump"]
 ```
 
-**Loaders** (`macho.py`, `elf.py`) parse segments, sections, symbols and entry
-points into a common interface; dynamic executables are rejected instead of
-approximated. **Decoder** (`x86.py`) covers the integer subset compilers emit.
-**CPU** (`cpu.py`) implements bit-exact flags, sub-register writes, and both the
-macOS and Linux syscall ABIs (`read`/`write`/`exit`/`execve`). **Engines**
-(`sym.py`) share one instruction semantics: the fork explorer for concrete
-addresses, the concolic explorer for symbolic ones.
+---
 
-## Verification: independent oracles
+## Core Subsystems
 
-| oracle | scope | result |
-|---|---|---|
-| `objdump` / `llvm-objdump` | every instruction boundary, 9 binaries | **724/724** exact |
-| real x86-64 CPU (Rosetta) | interpreter vs hardware, 4 Mach-O binaries × 100 inputs | **400/400** agree |
-| real x86-64 CPU (Linux/Docker) | synthesized exploits | flag printed / shell spawned |
-| concrete replay | every reported finding | only `verified=yes` is reported |
+### Dual-Architecture Support (`sledge/x86.py`, `sledge/arm64.py`, `sledge/arm64_exec.py`)
+- **x86-64**: covers integer ALU, shifts/rotates, `mul`/`div`/`idiv`, `bswap`, `bt`, `xchg`, `rep movsb`/`stosb`, `endbr64`, `-O2` XMM data movement/zeroing (`movups`/`movaps`/`movdqu`/`pxor`), and `fs:` TLS stack-canary slots.
+- **ARM64 (AArch64)**: fixed-width 32-bit decoder (`DecodeBitMasks`, `add/sub/and/orr/eor/madd/udiv/sdiv/ubfm/sbfm/csel`, `ldr/str/ldur/stur/ldp/stp`, `b/bl/b.cond/cbz/cbnz/tbz/tbnz/br/blr/ret`, `adr/adrp`, `svc #0x80` macOS & `svc #0` Linux syscalls) with transparent dispatch inside `CPU(image)` and `SymbolicExecutor(image)`.
 
+### Pluggable Solver Backends (`sledge/sat.py`, `sledge/bitblast.py`, `sledge/solver.py`)
+- **Built-in CDCL (`--backend cdcl`, default)**: zero dependencies; 2-watched-literal propagation preserving the highest-level `learnt[1]` invariant, 1-UIP conflict analysis, LBD clause reduction, VSIDS + phase saving, Luby restarts, and incremental assumptions.
+- **Optional Z3 SMT (`--backend z3` / `auto`)**: install with `pip install -e ".[z3]"` for heavy nonlinear constraints.
+
+### PIE / Dynamic ELF & Shadow Heap (`sledge/elf.py`, `sledge/models.py`)
+- Supports `ET_DYN` (PIE mapped at `0x555555554000`), parses `.dynsym`/`.dynstr`/`.rela.plt`/`.rela.dyn`, and binds external symbols to deterministic stubs in `0x7FFE00000000`.
+- Models `__libc_start_main`, `__stack_chk_fail`, `malloc`, `calloc`, `realloc`, `free`, `read`, `write`, `gets`, `fgets`, `puts`, `printf`, `memcpy`, `memmove`, `memset`, `strcpy`, `strncpy`, `strlen`, `strcmp`, `memcmp`, `exit`, `_exit`.
+- `ShadowHeap` guards every dynamic chunk with redzones and checks every heap read, write, and `free()` for `heap_oob_read`, `heap_oob_write`, `heap_uaf_read`, `heap_uaf_write`, `heap_double_free`, and `heap_invalid_free`.
+
+### MCP Server for AI Agents (`sledge/mcp_server.py`)
+Run `python3 -m sledge mcp` to expose Sledge over stdio (JSON-RPC 2.0) to any MCP-compatible agent client:
+
+```json
+{
+  "mcpServers": {
+    "sledge": {
+      "command": "python3",
+      "args": ["-m", "sledge", "mcp"]
+    }
+  }
+}
 ```
-$ python3 -m unittest discover -s tests -t .
-Ran 42 tests in 2.3s
-OK
-```
 
-CI runs on Linux: it rebuilds the ELF targets with gcc, runs the full suite with
-native ELF execution, and executes every demo. Native Mach-O tests need macOS +
-Rosetta and skip elsewhere; the committed Mach-O fixtures are the exact outputs
-of `targets/build.sh`.
+Exposed tools: `sledge_info`, `sledge_disasm`, `sledge_ir`, `sledge_run`, `sledge_minimize`, `sledge_report`.
 
-## Usage
+---
+
+## Benchmarks & Verification
+
+| Target | Arch / Format | Type | Engine | Goal | Cost / Time | Verified |
+|---|---|---|---|---|---|---|
+| `stack_smash` (`-O0`) | x86-64 Mach-O | Unbounded stack copy | `sym` | `hijack:win` | 65 states / 42 ms | **yes** (`FLAG{x64_owned}`) |
+| `stack_smash_O1` | x86-64 Mach-O | `-O1` partial overwrite | `sym` | `hijack:win` | 85 states / 157 ms | **yes** (`FLAG{x64_owned}`) |
+| `dispatch` | x86-64 Mach-O | Function pointer overflow | `sym` | `hijack:win` | 65 states / 39 ms | **yes** (`FLAG{x64_dispatch}`) |
+| `license` | x86-64 Mach-O | 32-bit FNV-like hash | `sym` / `hybrid` | `reach:win` | 2 states (7 ms) / 1 drill (191 ms) | **yes** (`FLAG{x64_cracked}`) |
+| `license_arm64` | **ARM64** Mach-O | 32-bit FNV-like hash | `sym` / `hybrid` | `reach:win` | 1 drill (497 ms) / native M-series CPU | **yes** (`FLAG{arm64_cracked}`) |
+| `stack_arm64` | **ARM64** Mach-O | Saved LR (`x30`) overwrite | `sym` | `hijack:win` | bytes `[25..32]` | **yes** (`FLAG{arm64_owned}`) |
+| `dispatch_arm64` | **ARM64** Mach-O | Indirect `blr x8` hijack | `sym` | `hijack:win` | bytes `[25..32]` | **yes** (`FLAG{arm64_dispatch}`) |
+| `pointer_call` | x86-64 ELF | Symbolic indirect load | `concolic` | `hijack:win` | 1 path / 3 ms | **yes** (`FLAG{symaddr}`) |
+| `getit_port` | x86-64 ELF | CSAW 2018 `get_it` port | `concolic` | `hijack:give_shell` | 1 path / 28 ms | **yes** (`execve`) |
+| `mul_overflow` | x86-64 ELF | Bounds on `n`, copy `4*n` | `sym` | `hijack:win` | 118 states / 45 ms | **yes** (`FLAG{mul_overflow}`) |
+| `heap_overflow` | x86-64 ELF | Adjacent-object overwrite | `sym` | `hijack:win` | 1 state / 1 ms | **yes** (`FLAG{heap_overflow}`) |
+| `rop_only` | x86-64 ELF | Stack overflow (no `win`) | `rop` | `rop` | offset 72 / 4 ms | **yes** (`execve`) |
+| Dynamic PIE suite | x86-64 PIE ELF | Heap OOB / UAF / Double-Free / Canary | `sym` / `hybrid` | `bug` | < 50 ms (`test_dynamic_heap.py`) | **yes** |
+
+---
+
+## Installation & CLI Reference
 
 ```bash
-# Mach-O targets
-sh targets/build.sh
-python3 -m sledge info   targets/bin/stack_smash
-python3 -m sledge disasm targets/bin/stack_smash
-python3 -m sledge run    targets/bin/stack_smash --goal hijack:win
-python3 -m sledge run    targets/bin/license     --goal reach:win
-
-# Linux ELF targets (Docker on macOS, gcc on Linux)
-sh targets/linux/build.sh
-python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win \
-        --engine concolic --input-size 72
-python3 -m sledge run targets/linux/bin/getit_port --goal hijack:give_shell \
-        --engine concolic --input-size 64
-python3 -m sledge rop targets/linux/bin/rop_only --native
-# cross-checks
-python3 -m sledge diff targets/bin/stack_smash --trials 200
-python3 -m sledge fuzz targets/bin/license --goal reach:win --trials 20000
+pip install -e .             # Zero required dependencies (Python 3.10+)
+pip install -e ".[z3]"       # Optional Z3 SMT backend
 ```
 
-Goals: `hijack`, `hijack:SYMBOL`, `reach:SYMBOL`, `execve`. `--json` emits the
-witness (input hex, target, controlled offsets, replay result, solver stats).
-`--engine concolic` enables model-guided address concretisation.
+```bash
+python3 -m sledge info     <binary>                                        # Arch, segments, PIE, GOT imports, symbols
+python3 -m sledge disasm   <binary> [--start SYM]                          # Disassemble x86-64 or ARM64
+python3 -m sledge ir       <binary> [--start SYM] --summary                # Lift x86-64 to Micro-IR + block summary
+python3 -m sledge run      <binary> --goal reach:win --engine hybrid       # sym | concolic | hybrid (--backend cdcl|z3|auto)
+python3 -m sledge run      <pie.elf> --goal bug --engine hybrid            # Shadow Heap OOB/UAF/double-free/canary
+python3 -m sledge minimize <binary> --goal hijack:win                      # Delta Debugging + per-byte attribution
+python3 -m sledge report   <binary> --goal reach:win --out report.html     # Self-contained interactive HTML report
+python3 -m sledge fuzz     <binary> --goal reach:win --guided              # Edge-coverage + CMP-dictionary fuzzer
+python3 -m sledge diff     <binary> --trials 200                           # Differential oracle vs native CPU
+python3 -m sledge mcp                                                      # Start stdio JSON-RPC 2.0 MCP server
+```
 
-## Supported subset
+---
 
-`mov`, `lea`, `add/adc/sub/sbb/and/or/xor/cmp/test`, `inc/dec/neg/not`,
-`shl/shr/sar` (constant counts), `imul`, `movzx`, `movsx`, `movsxd`,
-`cdqe/cwde/cqo/cdq`, `setcc`, `cmovcc`, `push/pop`, `call/ret/jmp/jcc/leave`,
-`nop` (incl. multi-byte), `syscall`. Memory: concrete addresses in fork mode;
-model-concretised addresses in concolic mode.
+## Module Map
 
-## Limits (deliberate and enforced)
+| Module | Role |
+|---|---|
+| `sledge/macho.py`, `sledge/elf.py`, `sledge/loader.py` | 64-bit Mach-O (`x86_64`/`arm64`), static ELF64 & PIE/dynamic ELF64 loader |
+| `sledge/x86.py`, `sledge/arm64.py` | Explicit-failure x86-64 and AArch64 instruction decoders |
+| `sledge/ir.py`, `sledge/lift_x86.py` | Unified bit-vector Micro-IR, x86-64 lifter, and algebraic block summarizer |
+| `sledge/cpu.py`, `sledge/arm64_exec.py` | Bit-exact concrete & symbolic x86-64 / ARM64 engines with coverage & CMP instrumentation |
+| `sledge/memory.py`, `sledge/models.py` | Copy-on-Write paged memory (`CoWMemory`), libc semantic models, and `ShadowHeap` |
+| `sledge/bv.py`, `sledge/bitblast.py`, `sledge/sat.py`, `sledge/solver.py` | Hash-consed BV DAG, Tseitin bit-blaster, CDCL SAT solver (2WL+1-UIP+LBD), and `SolverBackend` |
+| `sledge/sym.py`, `sledge/hybrid.py` | Symbolic/concolic explorer, `CoverageFuzzer`, and Driller-style `HybridEngine` |
+| `sledge/minimize.py`, `sledge/report.py`, `sledge/mcp_server.py` | Delta Debugging minimizer, interactive HTML report generator, and stdio MCP server |
+| `sledge/rop.py`, `sledge/cli.py` | Gadget verifier and unified CLI |
 
-* **No dynamic linking.** glibc/ld.so startup is out of scope; the original
-  `get_it` binary cannot be loaded, only the freestanding port. ELF support is
-  static `ET_EXEC` only.
-* **Symbolic addresses are concolic, not a theory.** Arrays are handled by
-  re-execution under a model, not by an SMT array solver; path explosion is
-  bounded by `--max-paths`.
-* No SSE/x87/floating point, no `div`/`idiv`, no one-operand `imul`; unsupported
-  instructions abort the path and are counted.
-* Syscalls: `read`/`write`/`exit`/`execve`; only `read(0, ...)` is symbolic.
-* **The ROP planner targets `execve("/bin/sh")`** from a fixed recipe: it needs
-  `pop rdi/rsi/rdx/rax; ret` and `syscall; ret`, plus a `/bin/sh` string. It is
-  not a general ROP compiler.
-* Single-threaded, one shared solver; forks copy the sparse memory map.
-* Not an angr replacement: a small, auditable engine whose claims are checked
-  against independent oracles.
+---
 
-MIT licensed.
+## Explicit Boundaries
+
+- **Model-based libc**: external dynamic imports are handled via explicit semantic models in `sledge/models.py`; unmodeled imports fail loudly rather than jumping to unmapped memory.
+- **Instruction scope**: covers compiler-emitted integer, bit, string, and basic XMM data-movement instructions on x86-64, and the integer/branch/load-store/syscall subset on ARM64; floating-point arithmetic and privileged instructions abort the path and increment `unsupported`.
+- **Symbolic memory**: `sym` requires concrete addresses; `concolic` concretizes soundly (appending `addr == c` to the path condition and branching on `addr != c`) rather than encoding full SMT array theory.
+
+MIT License.

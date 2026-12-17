@@ -1,223 +1,229 @@
 # Sledge
 
 [![tests](https://github.com/watanabe-hsad/sledge/actions/workflows/ci.yml/badge.svg)](https://github.com/watanabe-hsad/sledge/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Arch: x86-64 & ARM64](https://img.shields.io/badge/arch-x86--64%20%7C%20ARM64-purple.svg)](#双架构支持)
+[![Zero Required Dependencies](https://img.shields.io/badge/dependencies-zero%20required-brightgreen.svg)](#可插拔求解器后端)
+[![MCP Ready](https://img.shields.io/badge/MCP-stdio%20server-orange.svg)](#mcp-server接入-ai-agent)
+[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
 
 [English](README.md) | **中文**
 
-**面向真实 x86-64 二进制的符号执行与利用自动生成 —— 支持 Mach-O 与静态 ELF，
-全部从零实现。** 自带 Mach-O/ELF 加载器、x86-64 解码器、CPU 解释器、位爆破器
-和 CDCL SAT 求解器，不依赖 capstone、unicorn、angr、z3。
+**面向真实 `x86-64` 与 `ARM64` 二进制（Mach-O、静态 ELF 与 PIE/动态链接 ELF）的可审计符号执行、混合模糊测试与内存安全验证引擎 —— 纯 Python 从零构建。**
 
-给它一个编译好的漏洞程序，它会给出精确的输入字节，接管保存的返回地址或函数
-指针；然后把同一组字节交给**真 CPU** 回放——二进制自己打印 flag，或者弹出 shell。
+Sledge 集成了零依赖的全栈二进制分析能力（双架构加载器与解码器、统一 Micro-IR 提升器、写时拷贝分页内存、Shadow Heap 内存安全检测器、覆盖率引导 Fuzzer、Delta Debugging 输入最小化器、交互式 HTML 报告生成器、MCP Server、Tseitin 位爆破器与 CDCL SAT 求解器），并强制每条结论都通过**独立硬件与具体回放 Oracle 交叉验证**。
 
-```
-$ python3 -m sledge run targets/bin/stack_smash --goal hijack:win
-[+] PATH FOUND: control-flow hijack -> rip = 0x1000002d0 (win)
-    input      : 3f000000000000000000000000000000000000000000000000d00200000100...
-    controlled : input bytes [25, 26, 27, 28, 29, 30, 31, 32]
-    verified   : yes -- concrete x86-64 run executed 0x1000002d0
-    stdout     : 'FLAG{x64_owned}\n'
-    cost       : 65 states, 64 forks, 128 feasibility queries, 0 conflicts, 0.04s
-```
+---
 
-```
-$ python3 -m sledge run targets/linux/bin/getit_port --goal hijack:give_shell \
-      --engine concolic --input-size 64
-[+] PATH FOUND: control-flow hijack -> rip = 0x401000 (give_shell)
-    controlled : input bytes [40, 41, 42, 43, 44, 45, 46, 47]
-    verified   : yes -- concrete x86-64 run execve syscall reached
-    cost       : 1 states, 0 forks, 0 feasibility queries, 0 conflicts, 0.03s
-```
+## 核心亮点
 
-## 结果
+- **双架构支持（`x86-64` + 原生 `ARM64` / AArch64）**：一套统一接口透明加载、反汇编并符号/混合执行 x86-64 与 ARM64 二进制，在 Apple Silicon 上可直接与本机原生 ARM64 硬件做零模拟开销的差分验证。
+- **三引擎协同**：分叉式符号执行（`--engine sym`）、带完整路径约束的 Concolic 执行（`--engine concolic`），以及 Driller 风格的 **覆盖率引导 Fuzzing + 定向 Concolic 钻探混合引擎**（`--engine hybrid`）。
+- **覆盖真实二进制格式**：支持 64 位 Mach-O（`x86_64` 与 `arm64`）、静态 ELF64（`ET_EXEC`）以及 **PIE/动态链接 ELF64（`ET_DYN`）**（自动重定位与 `.dynsym`/`.rela.plt` GOT 桩拦截）。
+- **Shadow Heap 与 libc 语义模型**：内置 `malloc`/`calloc`/`realloc`/`free`、内存/字符串函数及 TLS `fs:0x28` 栈 Canary 模型，自动检出并验证 **堆越界读写（OOB）、释放后重用（UAF）、双重释放（Double Free）与栈 Canary 破坏**（`--goal bug`）。
+- **统一位向量 Micro-IR**：将 x86-64 基本块提升为正交微操作 IR，并自动计算代数级寄存器转移方程与 `delta_rsp`（`sledge ir --summary`）。
+- **可插拔求解器后端**：内置零依赖确定性 CDCL SAT 求解器（严格维护 `learnt[1]` 不变量的 2WL、1-UIP 冲突学习、LBD 子句回收、VSIDS、Luby 重启、增量 Assumptions），同时支持无缝切换 **Z3 SMT 后端**（`--backend auto|cdcl|z3`）。
+- **输入最小化、交互战报与 MCP Server**：内置 Delta Debugging + 逐字节角色归因（`sledge minimize`）、离线单文件交互式 HTML 报告（`sledge report`）以及零依赖 JSON-RPC 2.0 **MCP Server**（`sledge mcp`）。
 
-| 靶标 | 格式 | 漏洞类型 | 引擎 | 目标 | 代价 | 真机证明 |
-|---|---|---|---|---|---|---|
-| `stack_smash` (-O0) | Mach-O | 无界栈拷贝 | fork | `hijack:win` | 65 状态 / 0.04 s | `FLAG{x64_owned}` |
-| `stack_smash_O1` | Mach-O | -O1 部分覆盖 | fork | `hijack:win` | 85 状态 / 0.15 s | `FLAG{x64_owned}` |
-| `dispatch` | Mach-O | 函数指针溢出 | fork | `hijack:win` | 65 状态 / 0.04 s | `FLAG{x64_dispatch}` |
-| `license` | Mach-O | 32 位哈希校验 | fork | `reach:win` | 2 状态 / 0.006 s | `FLAG{x64_cracked}` |
-| `pointer_call` | ELF | 符号化地址间接调用 | **concolic** | `hijack:win` | 1 路径 / 0.002 s | `FLAG{symaddr}` |
-| `getit_port` | ELF | CSAW 2018 `get_it` | **concolic** | `hijack:give_shell` | 1 路径 / 0.02 s | shell → `PWNED` |
-| `mul_overflow` | ELF | 校验 n、拷贝 4n | fork | `hijack:win` | 118 状态 / 0.04 s | `FLAG{mul_overflow}` |
-| `heap_overflow` | ELF | 相邻对象溢出 | fork | `hijack:win` | 1 状态 / 0.001 s | `FLAG{heap_overflow}` |
-| `rop_only` | ELF | 无 win，ROP → execve | **rop** | `rop` | offset 72 / 9 字 | shell → `PWNED` |
+---
 
-`python3 bench/run.py` 会跑完整语料（包含一条 fork 引擎的故意拒绝），生成
-[`bench/RESULTS.md`](bench/RESULTS.md)。
+## 快速体验
 
-随机搜索基线（`sledge fuzz`）：每个目标随机 2 万次输入，**0** 次命中；它把栈
-溢出砸崩了 12,213 次，却从未把崩溃变成可控跳转。
+### 1. Apple Silicon 原生 ARM64 混合执行与真机差分验证
 
-## 符号化地址
+```console
+$ python3 -m sledge run targets/arm64/bin/license_arm64 --goal reach:win --engine hybrid --input-size 16
+[+] PATH FOUND: reach 0x100000480 (win)
+    input      : 79de3f5a000000000000000000000000
+    verified   : yes -- concrete arm64 run executed 0x100000480
+    stdout     : 'FLAG{arm64_cracked}\n'
+    cost       : 203 fuzz execs, 81 edges, 1 concolic drills, 0.497s
 
-fork 引擎只执行内存地址为常量的路径；像 `*(void **)(payload + off)` 这样
-`off` 由输入决定的读取，会让该路径以 `unsupported` 中止——这是纯位向量引擎
-的诚实边界。
-
-Sledge 为此增加了 **concolic 引擎**：执行时仍然全程跟踪 64 位位向量，但所有
-必须具体化的操作数（访存地址、syscall 参数、移位计数）都在输入模型下求值。
-路径结束时用求解器精化模型，并从初始状态**重放整条路径**——模型一变，所有
-地址都会重新求值。
-
-```
-$ python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --input-size 72
-[-] no path found (exhausted)          # fork 引擎：符号化地址
-
-$ python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win \
-      --engine concolic --input-size 72
-[+] PATH FOUND: control-flow hijack -> rip = 0x401028 (win)
-    controlled : input bytes [8, 9, 10, 11, 12, 13, 14, 15]
-    verified   : yes -- concrete x86-64 run executed 0x401028
-    stdout     : 'FLAG{symaddr}\n'
+$ python3 -m sledge diff targets/arm64/bin/license_arm64 --trials 30
+[=] differential: 30/30 agree (0 native timeouts skipped)
 ```
 
-可靠性仍然由同一套机制保证：任何结论都必须先在具体解释器（以及真机）上回放。
-这是 concolic 具体化，不是数组理论——边界一节写得很明确。
+### 2. Delta Debugging 输入最小化与逐字节角色归因（`sledge minimize`）
 
-## ROP 合成：没有 win 函数
+在 `O(k log n)` 次具体回放内剥离所有噪声字节，并精准标注每个有效字节的角色（`branch_guard` / `control` / `data`）：
 
-当二进制里没有现成的目标函数，Sledge 自己拼链：
-
-```
-$ python3 -m sledge rop targets/linux/bin/rop_only
-[+] ROP chain -> execve("/bin/sh"): rip offset 72
-    0x1001240  g_pop_rdi
-    0x1000190  g_binsh
-    0x1001242  g_pop_rsi
-    0x10022f0  g_argv
-    0x1001244  g_pop_rdx
-    0x0
-    0x1001246  g_pop_rax
-    0x3b
-    0x1001248  g_syscall
-    verified   : yes -- concrete execve (rax=59)
+```console
+$ python3 -m sledge minimize targets/bin/stack_smash --goal hijack:win
+[+] minimized  : 64 B -> 30 B (trimmed 34 B, zeroed 0 B, 55 replays)
+    minimal_hex: 3f000000000000000000000000000000000000000000000000d002000001
+    verified   : yes
+      byte[ 0] = 0x3f ('?')  role=branch_guard
+      byte[25] = 0xd0 ('.')  role=control
+      byte[26] = 0x02 ('.')  role=control
+      byte[27] = 0x00 ('.')  role=control
+      byte[28] = 0x00 ('.')  role=control
+      byte[29] = 0x01 ('.')  role=control
 ```
 
-1. **gadget**：从可执行段的**每个字节偏移**开始解码（gadget 本来就可能从指令中间开始）；
-2. **覆盖偏移**：由符号执行给出——引擎精确报告哪些输入字节落在保存的 RIP 上（这里是 72）；
-3. 布局链条，在具体解释器上回放，校验 `execve`、`rax=59`、`rdi -> "/bin/sh"`；
-   `sledge rop --native` 再把同一 payload 交给真 CPU，shell 执行 `echo PWNED`。
+### 3. 统一 Micro-IR 提升与基本块代数摘要（`sledge ir`）
 
-## 真实 CTF：CSAW 2018 Quals `get_it`
-
-`challenges/csaw2018_getit/` 收录了该题的公开源码：`main` 里 32 字节的 `gets()`
-缓冲区，以及执行 `system("/bin/sh")` 的 `give_shell()`。原题二进制是**动态链接
-的 glibc 程序**，本加载器明确拒绝（无 dyld/ld.so、无 libc）。因此我们把**未修改
-的原题源码**链接到 `runtime.c`——一个只用 Linux 原始 syscall 实现的
-`_start`/`gets`/`puts`/`system`。
-
+```console
+$ python3 -m sledge ir targets/bin/license --start win --summary
+; block 0x1000003b0 (7 insns -> 10 IR stmts)
+;   0x1000003b0: push       rbp
+;   0x1000003b1: mov        rbp rsp
+;   0x1000003b4: mov        edi 0x2000004
+;   0x1000003b9: mov        esi 0x1
+;   0x1000003be: lea        rdx qword [rip+0x2b]
+;   0x1000003c5: mov        ecx 0x12
+;   0x1000003ca: call       0x100000360
+  store64((sub rsp:64, 0x8:64)) = rbp:64
+  rsp = (sub rsp:64, 0x8:64)
+  rbp = rsp:64
+  rdi = zext64(0x2000004:32)
+  rsi = zext64(0x1:32)
+  rdx = (add 0x2b:64, 0x1000003c5:64)
+  rcx = zext64(0x12:32)
+  store64((sub rsp:64, 0x8:64)) = 0x1000003cf:64
+  rsp = (sub rsp:64, 0x8:64)
+  call 0x100000360:64 (ret=0x1000003cf)
+; summary: terminator=call delta_rsp=-16
+;   rcx <- 0x12
+;   rdx <- 0x1000003f0
+;   rsp <- (rsp - 0x10)
+;   rbp <- (rsp - 0x8)
+;   rsi <- 0x1
+;   rdi <- 0x2000004
 ```
-$ python3 -m sledge run targets/linux/bin/getit_port --goal hijack:give_shell \
-      --engine concolic --input-size 64
-[+] PATH FOUND: control-flow hijack -> rip = 0x401000 (give_shell)
-    controlled : input bytes [40, 41, 42, 43, 44, 45, 46, 47]
-    verified   : yes -- concrete x86-64 run execve syscall reached
+
+### 4. 离线交互式 HTML 可视化报告（`sledge report`）
+
+```console
+$ python3 -m sledge report targets/bin/license --goal reach:win --engine hybrid --out report.html
+[+] HTML report written to report.html (found=True, verified=True)
 ```
 
-偏移 32+8 是引擎自己算出来的。把同一份 payload 交给真机（Docker，x86-64）回放，
-shell 被拉起并执行 stdin 里剩下的命令：
+生成的单文件暗色主题 HTML 报告完全离线可用，包含：
+- 可点击检查的 **输入字节归因热力图**（`control` / `branch_guard` / `data` / `pad`）
+- 可点击查看反汇编的 **SVG 控制流执行图（CFG）**
+- **Micro-IR 提升与代数摘要视图**
+- **Shadow Heap 内存审计表**（chunk 基址、大小、`LIVE`/`FREED` 状态及 OOB/UAF 精确告警）
 
-```
-$ cat payload.bin; echo 'echo PWNED' | docker run --rm -i --platform linux/amd64 \
-    -v $PWD:/w:ro -w /w alpine:3.20 ./getit_port
-Do you understand gets?
-PWNED
-```
+---
 
-## 架构
+## 系统架构
 
 ```mermaid
 flowchart LR
-    BIN["Mach-O · 静态 ELF"] --> L["加载器<br/>段 · 符号"]
-    L --> D["x86-64 解码器<br/>ModRM/SIB/REX/rip-rel"]
-    D --> C["具体解释器<br/>位精确 flags · syscall"]
-    D --> S["符号执行<br/>64 位位向量"]
-    S --> F["fork 探索器<br/>可行性剪枝"]
-    S --> CO["concolic 探索器<br/>模型驱动地址具体化"]
-    F --> BB["位爆破 → CDCL 求解器"]
-    CO --> BB
-    BB -->|模型| I["输入字节"]
+    BIN["Mach-O (x86-64 / ARM64)<br/>静态 & PIE/动态 ELF64"] --> L["加载器<br/>段 · 重定位 · GOT 桩绑定"]
+    L --> D["双架构解码器<br/>x86-64 (XMM/fs:) · ARM64 (AArch64)"]
+    D --> IR["Micro-IR 提升器<br/>lift_x86 · summarize_block"]
+    D --> C["具体 CPU 解释器<br/>位精确标志 · 边覆盖率 · CMP 反馈"]
+    D --> S["符号 / Concolic 引擎<br/>64 位位向量 · CoW 分页内存"]
+    C <--> H["混合引擎 (Driller)<br/>覆盖率 Fuzz <-> 定向 Concolic"]
+    S <--> H
+    C --> M["Shadow Heap & Libc 模型<br/>OOB · UAF · Double-Free · Canary"]
+    S --> M
+    S --> SB["SolverBackend<br/>自研 CDCL (2WL+LBD) | Z3"]
+    SB -->|求解模型| I["候选输入"]
     I --> C
-    C -->|"执行到目标 / execve"| P["已验证的证明"]
-    C -. "差分测试" .-> R["真 CPU（Rosetta / Linux）"]
-    D -. "指令边界 oracle" .-> O["objdump / llvm-objdump"]
+    C -->|"回放验证通过"| P["最小化器 · HTML 战报 · MCP Server"]
+    C -. "差分测试 Oracle" .-> R["真机 CPU（Apple Silicon / Rosetta / Linux）"]
+    D -. "指令边界 Oracle" .-> O["objdump / llvm-objdump"]
 ```
 
-**加载器**（`macho.py`、`elf.py`）把段、节、符号、入口解析成统一接口；动态
-可执行文件直接拒绝而不是近似。**解码器**（`x86.py`）覆盖编译器实际生成的整数
-指令子集。**CPU**（`cpu.py`）实现位精确的 CF/PF/AF/ZF/SF/OF、子寄存器写入语义，
-以及 macOS/Linux 两套 syscall ABI（`read`/`write`/`exit`/`execve`）。**引擎**
-（`sym.py`）共享同一套指令语义：fork 探索器处理具体地址，concolic 探索器处理
-符号化地址。
+---
 
-## 验证：三个独立 oracle
+## 核心子系统
 
-| oracle | 范围 | 结果 |
-|---|---|---|
-| `objdump` / `llvm-objdump` | 9 个二进制的每一条指令边界 | **724/724** 精确一致 |
-| 真 x86-64 CPU（Rosetta） | 解释器 vs 硬件，4 个 Mach-O × 100 组输入 | **400/400** 一致 |
-| 真 x86-64 CPU（Linux/Docker） | 自动生成的利用 | 打印 flag / 弹出 shell |
-| 具体回放 | 每一个报告的结论 | 只有 `verified=yes` 才会被接受 |
+### 双架构支持（`x86.py`、`arm64.py`、`arm64_exec.py`）
+- **x86-64**：支持整数 ALU、移位/循环移位、`mul`/`div`/`idiv`、`bswap`、`bt`、`xchg`、`rep movsb`/`stosb`、`endbr64`、`-O2` XMM 数据搬移/清零（`movups`/`movaps`/`movdqu`/`pxor`）以及 `fs:` TLS 栈 Canary 读取。
+- **ARM64（AArch64）**：定长 32 位解码器（`DecodeBitMasks`、`add/sub/and/orr/eor/madd/udiv/sdiv/ubfm/sbfm/csel`、`ldr/str/ldur/stur/ldp/stp`、`b/bl/b.cond/cbz/cbnz/tbz/tbnz/br/blr/ret`、`adr/adrp`、macOS `svc #0x80` 与 Linux `svc #0` 系统调用），`CPU(image)` 与 `SymbolicExecutor(image)` 自动按架构分派。
 
+### 可插拔求解器后端（`sat.py`、`bitblast.py`、`solver.py`）
+- **内置 CDCL（`--backend cdcl`，默认零依赖）**：2-Watched Literals 单位传播（严格维护最高决策层 `learnt[1]` 监听不变量）、1-UIP 冲突分析、LBD 学习子句回收、VSIDS + 相位保存、Luby 重启、增量 Assumptions。
+- **可选 Z3 SMT（`--backend z3` / `auto`）**：通过 `pip install -e ".[z3]"` 启用，应对重型非线性与字级位向量约束。
+
+### PIE / 动态 ELF 与 Shadow Heap（`elf.py`、`models.py`）
+- 支持 `ET_DYN`（PIE 固定映射至 `0x555555554000`），解析 `.dynsym`/`.dynstr`/`.rela.plt`/`.rela.dyn`，将外部导入绑定到 `0x7FFE00000000` 处的虚拟桩。
+- 双模式建模 `__libc_start_main`、`__stack_chk_fail`、`malloc`、`calloc`、`realloc`、`free`、`read`、`write`、`gets`、`fgets`、`puts`、`printf`、`memcpy`、`memmove`、`memset`、`strcpy`、`strncpy`、`strlen`、`strcmp`、`memcmp`、`exit`、`_exit`。
+- `ShadowHeap` 为每个动态 chunk 添加红区隔离，在每次堆读写与 `free()` 时检测 `heap_oob_read`、`heap_oob_write`、`heap_uaf_read`、`heap_uaf_write`、`heap_double_free` 与 `heap_invalid_free`。
+
+### MCP Server（接入 AI Agent，`mcp_server.py`）
+通过 `python3 -m sledge mcp` 启动基于 stdio 的 JSON-RPC 2.0 MCP 服务，把 Sledge 变成 AI 安全 Agent 的确定性程序分析与验证外脑：
+
+```json
+{
+  "mcpServers": {
+    "sledge": {
+      "command": "python3",
+      "args": ["-m", "sledge", "mcp"]
+    }
+  }
+}
 ```
-$ python3 -m unittest discover -s tests -t .
-Ran 42 tests in 2.3s
-OK
-```
 
-CI 跑在 Linux 上：用 gcc 重建 ELF 靶标，运行完整测试（ELF 用例直接真机执行），
-并跑所有 demo。Mach-O 的原生测试需要 macOS + Rosetta，在其他平台自动跳过；
-仓库中的 Mach-O 靶标就是 `targets/build.sh` 的原始产物。
+提供 6 个标准 MCP 工具：`sledge_info`、`sledge_disasm`、`sledge_ir`、`sledge_run`、`sledge_minimize`、`sledge_report`。
 
-## 用法
+---
+
+## 基准与验证结果
+
+| 靶标 | 架构 / 格式 | 类型 | 引擎 | 目标 | 开销 / 耗时 | 验证状态 |
+|---|---|---|---|---|---|---|
+| `stack_smash` (`-O0`) | x86-64 Mach-O | 无界栈拷贝 | `sym` | `hijack:win` | 65 状态 / 42 ms | **通过**（`FLAG{x64_owned}`） |
+| `stack_smash_O1` | x86-64 Mach-O | `-O1` 部分覆盖 | `sym` | `hijack:win` | 85 状态 / 157 ms | **通过**（`FLAG{x64_owned}`） |
+| `dispatch` | x86-64 Mach-O | 函数指针溢出 | `sym` | `hijack:win` | 65 状态 / 39 ms | **通过**（`FLAG{x64_dispatch}`） |
+| `license` | x86-64 Mach-O | 32 位哈希校验 | `sym` / `hybrid` | `reach:win` | 2 状态 (7 ms) / 1 钻探 (191 ms) | **通过**（`FLAG{x64_cracked}`） |
+| `license_arm64` | **ARM64** Mach-O | 32 位哈希校验 | `sym` / `hybrid` | `reach:win` | 1 钻探 (497 ms) / 原生 M 芯片真机 | **通过**（`FLAG{arm64_cracked}`） |
+| `stack_arm64` | **ARM64** Mach-O | 保存的 LR（`x30`）覆盖 | `sym` | `hijack:win` | 字节 `[25..32]` | **通过**（`FLAG{arm64_owned}`） |
+| `dispatch_arm64` | **ARM64** Mach-O | 间接调用 `blr x8` 劫持 | `sym` | `hijack:win` | 字节 `[25..32]` | **通过**（`FLAG{arm64_dispatch}`） |
+| `pointer_call` | x86-64 ELF | 符号化地址间接调用 | `concolic` | `hijack:win` | 1 路径 / 3 ms | **通过**（`FLAG{symaddr}`） |
+| `getit_port` | x86-64 ELF | CSAW 2018 `get_it` 移植 | `concolic` | `hijack:give_shell` | 1 路径 / 28 ms | **通过**（`execve`） |
+| `mul_overflow` | x86-64 ELF | 校验 `n`、拷贝 `4*n` | `sym` | `hijack:win` | 118 状态 / 45 ms | **通过**（`FLAG{mul_overflow}`） |
+| `heap_overflow` | x86-64 ELF | 相邻对象覆盖 | `sym` | `hijack:win` | 1 状态 / 1 ms | **通过**（`FLAG{heap_overflow}`） |
+| `rop_only` | x86-64 ELF | 无 `win` 栈溢出 | `rop` | `rop` | offset 72 / 4 ms | **通过**（`execve`） |
+| 动态 PIE 测试集 | x86-64 PIE ELF | 堆 OOB / UAF / Double-Free / Canary | `sym` / `hybrid` | `bug` | < 50 ms（`test_dynamic_heap.py`） | **通过** |
+
+---
+
+## 安装与命令行速查
 
 ```bash
-# Mach-O 靶标
-sh targets/build.sh
-python3 -m sledge info   targets/bin/stack_smash
-python3 -m sledge disasm targets/bin/stack_smash
-python3 -m sledge run    targets/bin/stack_smash --goal hijack:win
-python3 -m sledge run    targets/bin/license     --goal reach:win
-
-# Linux ELF 靶标（macOS 上用 Docker，Linux 上直接用 gcc）
-sh targets/linux/build.sh
-python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win \
-        --engine concolic --input-size 72
-python3 -m sledge run targets/linux/bin/getit_port --goal hijack:give_shell \
-        --engine concolic --input-size 64
-python3 -m sledge rop targets/linux/bin/rop_only --native
-
-# 交叉验证
-python3 -m sledge diff targets/bin/stack_smash --trials 200
-python3 -m sledge fuzz targets/bin/license --goal reach:win --trials 20000
+pip install -e .             # 零必需依赖（Python 3.10+）
+pip install -e ".[z3]"       # 可选：启用 Z3 SMT 后端
 ```
 
-目标：`hijack`、`hijack:符号`、`reach:符号`、`execve`。`--json` 输出完整证据
-（输入 hex、目标地址、可控字节偏移、回放结果、求解器统计）。
-`--engine concolic` 启用模型驱动的地址具体化。
+```bash
+python3 -m sledge info     <binary>                                        # 架构、段信息、PIE、GOT 导入与符号表
+python3 -m sledge disasm   <binary> [--start SYM]                          # 反汇编 x86-64 或 ARM64 代码段
+python3 -m sledge ir       <binary> [--start SYM] --summary                # 提升 x86-64 到 Micro-IR 并打印代数摘要
+python3 -m sledge run      <binary> --goal reach:win --engine hybrid       # sym | concolic | hybrid (--backend cdcl|z3|auto)
+python3 -m sledge run      <pie.elf> --goal bug --engine hybrid            # Shadow Heap OOB/UAF/Double-Free/Canary 检测
+python3 -m sledge minimize <binary> --goal hijack:win                      # Delta Debugging 最小化与字节归因
+python3 -m sledge report   <binary> --goal reach:win --out report.html     # 生成离线交互式 HTML 报告
+python3 -m sledge fuzz     <binary> --goal reach:win --guided              # 边覆盖率 + CMP 字典引导 Fuzzer
+python3 -m sledge diff     <binary> --trials 200                           # 与真机 CPU 随机差分测试
+python3 -m sledge mcp                                                      # 启动 stdio JSON-RPC 2.0 MCP Server
+```
 
-## 支持的指令子集
+---
 
-`mov`、`lea`、`add/adc/sub/sbb/and/or/xor/cmp/test`、`inc/dec/neg/not`、
-`shl/shr/sar`（常量计数）、`imul`、`movzx`、`movsx`、`movsxd`、
-`cdqe/cwde/cqo/cdq`、`setcc`、`cmovcc`、`push/pop`、`call/ret/jmp/jcc/leave`、
-`nop`（含多字节）、`syscall`。内存：fork 模式下必须是具体地址；concolic 模式
-下由模型具体化。
+## 模块地图
 
-## 边界（有意为之，代码强制）
+| 模块 | 职责 |
+|---|---|
+| `sledge/macho.py`、`sledge/elf.py`、`sledge/loader.py` | 64 位 Mach-O（`x86_64`/`arm64`）、静态 ELF64 与 PIE/动态 ELF64 加载器 |
+| `sledge/x86.py`、`sledge/arm64.py` | 显式失败的 x86-64 与 AArch64 指令解码器 |
+| `sledge/ir.py`、`sledge/lift_x86.py` | 统一位向量 Micro-IR、x86-64 提升器与基本块代数摘要器 |
+| `sledge/cpu.py`、`sledge/arm64_exec.py` | 位精确 x86-64 / ARM64 具体与符号引擎（内置边覆盖率与 CMP 反馈） |
+| `sledge/memory.py`、`sledge/models.py` | 写时拷贝分页内存（`CoWMemory`）、libc 语义模型与 `ShadowHeap` |
+| `sledge/bv.py`、`sledge/bitblast.py`、`sledge/sat.py`、`sledge/solver.py` | Hash-consed BV DAG、Tseitin 位爆破、CDCL 求解器（2WL+1-UIP+LBD）与 `SolverBackend` |
+| `sledge/sym.py`、`sledge/hybrid.py` | 符号/Concolic 引擎、`CoverageFuzzer` 与 Driller 风格 `HybridEngine` |
+| `sledge/minimize.py`、`sledge/report.py`、`sledge/mcp_server.py` | Delta Debugging 最小化器、交互式 HTML 报告生成器与 stdio MCP Server |
+| `sledge/rop.py`、`sledge/cli.py` | Gadget 验证器与命令行统一入口 |
 
-* **不支持动态链接。** glibc/ld.so 启动超出范围；原版 `get_it` 二进制无法加载，
-  只能加载 freestanding 移植版。ELF 支持仅限静态 `ET_EXEC`。
-* **符号化地址走 concolic，而不是数组理论。** 数组通过模型下重执行处理，而不是
-  SMT 数组求解；路径爆炸由 `--max-paths` 约束。
-* 无 SSE/x87/浮点，无 `div`/`idiv`，无一操作数 `imul`；不支持的指令会中止路径
-  并计入统计。
-* syscall 仅 `read`/`write`/`exit`/`execve`；只有 `read(0, ...)` 被符号化。
-* **ROP 规划器针对 `execve("/bin/sh")`**：需要 `pop rdi/rsi/rdx/rax; ret` 与
-  `syscall; ret`，以及 `/bin/sh` 字符串；它不是通用 ROP 编译器。
-* 单线程、单求解器；分叉时复制稀疏内存映射。
-* 它不是 angr 的替代品：一个可审计的小引擎，每个结论都要过独立 oracle。
+---
+
+## 设计边界（显式强制）
+
+- **基于语义模型的 libc 拦截**：外部动态导入通过 `sledge/models.py` 精确建模；未建模的外部符号会显式报错中止路径，绝不静默跳过。
+- **指令覆盖范围**：覆盖编译器常见整数、位操作、串操作及基础 XMM 数据搬移/清零指令（x86-64）以及整数/分支/访存/系统调用子集（ARM64）；浮点算术与特权指令会中止当前路径并计入 `unsupported`。
+- **符号化内存**：`sym` 要求具体地址；`concolic` 通过带等式路径约束的模型具体化与不等式分支可靠处理符号地址，而非引入完整 SMT 数组理论。
 
 MIT 协议。

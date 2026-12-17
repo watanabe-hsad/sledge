@@ -57,15 +57,16 @@ class Reg:
 
 
 class Mem:
-    __slots__ = ("base", "index", "scale", "disp", "size", "rip")
+    __slots__ = ("base", "index", "scale", "disp", "size", "rip", "seg")
 
-    def __init__(self, base, index, scale, disp, size, rip):
+    def __init__(self, base, index, scale, disp, size, rip, seg=0):
         self.base = base
         self.index = index
         self.scale = scale
         self.disp = disp
         self.size = size
         self.rip = rip
+        self.seg = seg
 
     def __repr__(self):
         parts = []
@@ -78,10 +79,22 @@ class Mem:
         inner = " + ".join(parts) if parts else "0"
         if self.disp:
             inner += f"{self.disp:+#x}"
-        return f"{self.size_name()}[{inner}]"
+        seg_prefix = {0x64: "fs:", 0x65: "gs:"}.get(self.seg, "")
+        return f"{self.size_name()}{seg_prefix}[{inner}]"
 
     def size_name(self):
-        return {1: "byte ", 2: "word ", 4: "dword ", 8: "qword "}[self.size]
+        return {1: "byte ", 2: "word ", 4: "dword ", 8: "qword ", 16: "xmmword "}[self.size]
+
+
+class XmmReg:
+    __slots__ = ("idx", "size")
+
+    def __init__(self, idx: int, size: int = 16):
+        self.idx = idx
+        self.size = size
+
+    def __repr__(self):
+        return f"xmm{self.idx}"
 
 
 class Imm:
@@ -97,7 +110,7 @@ class Imm:
 
 class Insn:
     __slots__ = ("addr", "length", "op", "size", "dst", "src", "src2", "imm",
-                 "cond", "target", "raw", "rex")
+                 "cond", "target", "raw", "rex", "rep")
 
     def __init__(self, addr, raw):
         self.addr = addr
@@ -112,6 +125,7 @@ class Insn:
         self.cond = None
         self.target = None
         self.rex = 0
+        self.rep = 0
 
     def __repr__(self):
         parts = []
@@ -176,13 +190,15 @@ def decode(mem, addr: int) -> Insn:
     rex = 0
     opsize = 0
     rep = 0
+    seg = 0
     for _ in range(15):
         b = r.mem.rb(r.p)
         if b == 0x66:
             opsize = 2
             r.p += 1
         elif b in (0x2E, 0x36, 0x3E, 0x26, 0x64, 0x65):
-            r.p += 1                      # segment override: no effect for us
+            seg = b
+            r.p += 1
         elif b == 0x67:
             r.p += 1                      # address-size override: unsupported
         elif b in (0xF0, 0xF2, 0xF3):
@@ -213,6 +229,7 @@ def decode(mem, addr: int) -> Insn:
         insn.target = target
         insn.imm = imm
         insn.rex = rex
+        insn.rep = rep
         return insn
 
     def modrm(sz, force_reg_size=None):
@@ -252,7 +269,44 @@ def decode(mem, addr: int) -> Insn:
             disp = _sx(r.rb(), 8)
         elif mod == 2:
             disp = _sx(r.r32(), 32)
-        return reg, Mem(base, index, scale, disp, sz, rip)
+        return reg, Mem(base, index, scale, disp, sz, rip, seg=seg)
+
+    def modrm_xmm():
+        modrm_b = r.rb()
+        mod = modrm_b >> 6
+        regf = (modrm_b >> 3) & 7
+        rmf = modrm_b & 7
+        reg = regf | (R << 3)
+        if mod == 3:
+            idx = rmf | (B << 3)
+            return XmmReg(reg), XmmReg(idx)
+        base = None
+        index = None
+        scale = 1
+        disp = 0
+        rip = False
+        if rmf == 4:
+            sib = r.rb()
+            ss = sib >> 6
+            idxfield = ((sib >> 3) & 7) | (X << 3)
+            basefield = (sib & 7) | (B << 3)
+            scale = 1 << ss
+            if not (idxfield == 4 and not X):
+                index = idxfield
+            if (sib & 7) == 5 and mod == 0:
+                disp = _sx(r.r32(), 32)
+            else:
+                base = basefield
+        elif rmf == 5 and mod == 0:
+            disp = _sx(r.r32(), 32)
+            rip = True
+        else:
+            base = rmf | (B << 3)
+        if mod == 1:
+            disp = _sx(r.rb(), 8)
+        elif mod == 2:
+            disp = _sx(r.r32(), 32)
+        return XmmReg(reg), Mem(base, index, scale, disp, 16, rip, seg=seg)
 
     # ---------------------------------------------------------------- 00-3d
     if opcode <= 0x3D and (opcode & 7) <= 5:
@@ -324,6 +378,10 @@ def decode(mem, addr: int) -> Insn:
         sz = 1 if opcode == 0x84 else size
         _reg, rm = modrm(sz)
         return finish("test", dst=rm, src=Reg(_reg, sz), isize=sz)
+    if opcode in (0x86, 0x87):
+        sz = 1 if opcode == 0x86 else size
+        _reg, rm = modrm(sz)
+        return finish("xchg", dst=rm, src=Reg(_reg, sz), isize=sz)
 
     # ---------------------------------------------------------------- 88-8d
     if opcode in (0x88, 0x89):
@@ -341,14 +399,23 @@ def decode(mem, addr: int) -> Insn:
         return finish("lea", dst=Reg(_reg, size), src=rm, isize=size)
 
     # ---------------------------------------------------------------- 90-99
-    if opcode == 0x90:
+    if opcode == 0x90 and not B:
         return finish("nop")
+    if 0x90 <= opcode <= 0x97:
+        idx = (opcode & 7) | (B << 3)
+        return finish("xchg", dst=Reg(0, size), src=Reg(idx, size), isize=size)
     if opcode == 0x98:
         if W:
             return finish("cdqe", isize=8)
         return finish("cwde", isize=4)
     if opcode == 0x99:
         return finish("cqo" if W else "cdq", isize=8 if W else 4)
+
+    # ---------------------------------------------------------------- a4/aa (string ops)
+    if opcode == 0xA4:
+        return finish("rep_movsb" if rep == 0xF3 else "movsb", isize=1)
+    if opcode == 0xAA:
+        return finish("rep_stosb" if rep == 0xF3 else "stosb", isize=1)
 
     # ---------------------------------------------------------------- a8/a9
     if opcode in (0xA8, 0xA9):
@@ -370,7 +437,11 @@ def decode(mem, addr: int) -> Insn:
         sz = 1 if opcode in (0xC0, 0xD0, 0xD2) else size
         digit, rm = modrm(sz)
         digit &= 7
-        if digit == 4:
+        if digit == 0:
+            name = "rol"
+        elif digit == 1:
+            name = "ror"
+        elif digit == 4:
             name = "shl"
         elif digit == 5:
             name = "shr"
@@ -451,9 +522,23 @@ def decode(mem, addr: int) -> Insn:
         op2 = r.rb()
         if op2 == 0x05:
             return finish("syscall", isize=8)
+        if op2 == 0x1E and rep == 0xF3:
+            b3 = r.rb()
+            if b3 in (0xFA, 0xFB):        # endbr64 / endbr32 (CET landing pad)
+                return finish("nop")
+            raise DecodeError(addr, r.raw(), f"unsupported F3 0F 1E {b3:02x}")
         if op2 == 0x1F:
             _reg, rm = modrm(size)
             return finish("nop", dst=rm, isize=size)
+        if op2 in (0x10, 0x28, 0x6F):     # movups / movaps / movdqu / movdqa load
+            xreg, xrm = modrm_xmm()
+            return finish("vmov", dst=xreg, src=xrm, isize=16)
+        if op2 in (0x11, 0x29, 0x7F):     # movups / movaps / movdqu / movdqa store
+            xreg, xrm = modrm_xmm()
+            return finish("vmov", dst=xrm, src=xreg, isize=16)
+        if op2 in (0x57, 0xEF):           # xorps / pxor
+            xreg, xrm = modrm_xmm()
+            return finish("vxor", dst=xreg, src=xrm, isize=16)
         if 0x40 <= op2 <= 0x4F:
             cc = COND_NAMES[op2 & 0xF]
             _reg, rm = modrm(size)
@@ -468,14 +553,26 @@ def decode(mem, addr: int) -> Insn:
             cc = COND_NAMES[op2 & 0xF]
             _reg, rm = modrm(1)
             return finish("setcc", dst=rm, cond=cc, isize=1)
+        if op2 == 0xA3:                   # bt r/m, r
+            _reg, rm = modrm(size)
+            return finish("bt", dst=rm, src=Reg(_reg, size), isize=size)
         if op2 == 0xAF:
             _reg, rm = modrm(size)
             return finish("imul", dst=Reg(_reg, size), src=rm, isize=size)
+        if op2 == 0xBA:                   # bt r/m, imm8
+            digit, rm = modrm(size)
+            if (digit & 7) != 4:
+                raise DecodeError(addr, r.raw(), f"unsupported 0F BA /{digit & 7}")
+            return finish("bt", dst=rm, src=Imm(r.rb(), 1), isize=size)
         if op2 in (0xB6, 0xB7, 0xBE, 0xBF):
             srcsz = 1 if op2 in (0xB6, 0xBE) else 2
             _reg, rm = modrm(srcsz, force_reg_size=size)
             name = "movzx" if op2 in (0xB6, 0xB7) else "movsx"
             return finish(name, dst=Reg(_reg, size), src=rm, isize=srcsz)
+        if 0xC8 <= op2 <= 0xCF:           # bswap r32/r64
+            idx = (op2 & 7) | (B << 3)
+            bsz = 8 if W else 4
+            return finish("bswap", dst=Reg(idx, bsz), isize=bsz)
         raise DecodeError(addr, r.raw(), f"unsupported 0F {op2:02x}")
 
     raise DecodeError(addr, r.raw(), f"unsupported opcode {opcode:02x}")

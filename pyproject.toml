@@ -4,12 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sledge"
-version = "1.0.0"
-description = "Symbolic execution and exploit synthesis for real x86-64 Mach-O and static ELF binaries"
-keywords = ["symbolic-execution", "concolic", "x86-64", "mach-o", "elf", "sat-solver", "exploit-development"]
+version = "2.0.0"
+description = "Dual-architecture (x86-64 & ARM64) symbolic, concolic, and hybrid binary analysis with Micro-IR, PIE/dynamic ELF, Shadow Heap, HTML reports, and MCP server"
+keywords = ["symbolic-execution", "concolic", "fuzzing", "x86-64", "arm64", "aarch64", "mach-o", "elf", "sat-solver", "micro-ir", "memory-safety", "mcp"]
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
+
+[project.optional-dependencies]
+z3 = ["z3-solver>=4.12"]
 
 [project.scripts]
 sledge = "sledge.cli:main"

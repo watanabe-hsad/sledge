@@ -7,7 +7,7 @@ on:
 
 jobs:
   linux:
-    # Static ELF targets execute natively here; Mach-O native tests skip.
+    # Static/PIE ELF targets execute natively here; Mach-O native tests skip.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,21 +23,40 @@ jobs:
           (llvm-objdump --version | head -1) || echo "llvm-objdump unavailable"
       - name: unit tests
         run: python3 -m unittest discover -s tests -t . -v
-      - name: demo (Mach-O stack smash)
-        run: python3 -m sledge run targets/bin/stack_smash --goal hijack:win
-      - name: demo (Mach-O function pointer)
-        run: python3 -m sledge run targets/bin/dispatch --goal hijack:win
-      - name: demo (Mach-O crackme)
-        run: python3 -m sledge run targets/bin/license --goal reach:win
-      - name: demo (symbolic address, concolic)
-        run: python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --engine concolic --input-size 72
-      - name: demo (CSAW 2018 get_it, concolic)
-        run: python3 -m sledge run targets/linux/bin/getit_port --goal hijack:give_shell --engine concolic --input-size 64
-      - name: demo (heap overflow)
-        run: python3 -m sledge run targets/linux/bin/heap_overflow --goal hijack:win --input-size 168
+      - name: demo (Mach-O stack smash & minimize)
+        run: |
+          python3 -m sledge run targets/bin/stack_smash --goal hijack:win
+          python3 -m sledge minimize targets/bin/stack_smash --goal hijack:win
+      - name: demo (Mach-O crackme — hybrid & Micro-IR)
+        run: |
+          python3 -m sledge run targets/bin/license --goal reach:win --engine hybrid --input-size 16
+          python3 -m sledge ir targets/bin/license --start win --summary
+      - name: demo (ARM64 hybrid & stack)
+        run: |
+          python3 -m sledge run targets/arm64/bin/license_arm64 --goal reach:win --engine hybrid --input-size 16
+          python3 -m sledge run targets/arm64/bin/stack_arm64 --goal hijack:win
+      - name: demo (symbolic address & CSAW 2018 get_it, concolic)
+        run: |
+          python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --engine concolic --input-size 72
+          python3 -m sledge run targets/linux/bin/getit_port --goal hijack:give_shell --engine concolic --input-size 64
       - name: demo (ROP to execve, native)
         run: python3 -m sledge rop targets/linux/bin/rop_only --native
+      - name: demo (HTML visual report)
+        run: python3 -m sledge report targets/bin/license --goal reach:win --engine hybrid --input-size 16 --out /tmp/sledge_report.html
       - name: benchmark corpus
         run: python3 bench/run.py
       - name: rebuild ELF targets from source (reproducibility)
         run: sh targets/linux/build.sh
+
+  macos-arm64:
+    # Native Apple Silicon ARM64 hardware differential & replay verification.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: native ARM64 & core tests
+        run: python3 -m unittest tests.test_arm64 tests.test_tools tests.test_sat_hard tests.test_ir tests.test_dynamic_heap tests.test_hybrid tests.test_bv tests.test_macho -v
+      - name: native Apple Silicon differential test
+        run: python3 -m sledge diff targets/arm64/bin/license_arm64 --trials 30

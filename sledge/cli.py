@@ -13,10 +13,16 @@ import time
 import shutil
 
 from .cpu import CPU
+from .hybrid import CoverageFuzzer, HybridEngine
+from .ir import pretty as ir_pretty, summarize_block
+from .lift_x86 import lift_block
 from .loader import load
+from .mcp_server import serve_stdio
+from .minimize import minimize_input
+from .report import generate_html_report
 from .sym import SymbolicExecutor
 from .rop import synthesize_execve, describe
-from . import x86
+from . import arm64, x86
 
 
 def resolve(image: MachO, spec: str) -> int:
@@ -34,13 +40,15 @@ def resolve(image: MachO, spec: str) -> int:
 def parse_goal(image, spec: str):
     if spec == "execve":
         return "execve", None
+    if spec == "bug":
+        return "bug", None
     if spec == "hijack":
         return "hijack", None
     if spec.startswith("hijack:"):
         return "hijack", resolve(image, spec.split(":", 1)[1])
     if spec.startswith("reach:"):
         return "reach", resolve(image, spec.split(":", 1)[1])
-    raise SystemExit("sledge: goal must be hijack, hijack:SYM or reach:SYM")
+    raise SystemExit("sledge: goal must be hijack, hijack:SYM, reach:SYM, bug, or execve")
 
 
 def label_of(image, addr: int) -> str:
@@ -53,6 +61,8 @@ def label_of(image, addr: int) -> str:
 def native_command(image, path: str, timeout: int = 5):
     """How to execute the target on this host, or None."""
     if getattr(image, "abi", "macho") == "macho":
+        if getattr(image, "arch", "x86_64") == "arm64":
+            return [path]
         return ["arch", "-x86_64", path]
     if sys.platform.startswith("linux"):
         return [path]
@@ -78,15 +88,21 @@ def run_native(image, path: str, data: bytes, timeout: float = 20.0):
 def cmd_run(args) -> int:
     image = load(args.binary)
     kind, addr = parse_goal(image, args.goal)
-    ex = SymbolicExecutor(image, max_states=args.max_states,
-                          max_steps=args.max_steps, time_limit=args.time_limit,
-                          trace=args.trace, prune=not args.no_prune,
-                          input_size=args.input_size)
-    if args.engine == "concolic":
-        res = ex.explore_concolic(kind, addr, input_size=args.input_size,
-                                  max_paths=args.max_paths)
+    if args.engine == "hybrid":
+        hyb = HybridEngine(image, input_size=args.input_size, seed=args.seed,
+                           backend=args.backend, max_steps=args.max_steps,
+                           time_limit=args.time_limit)
+        res = hyb.explore(kind, addr)
     else:
-        res = ex.explore(kind, addr)
+        ex = SymbolicExecutor(image, max_states=args.max_states,
+                              max_steps=args.max_steps, time_limit=args.time_limit,
+                              trace=args.trace, prune=not args.no_prune,
+                              input_size=args.input_size, backend=args.backend)
+        if args.engine == "concolic":
+            res = ex.explore_concolic(kind, addr, input_size=args.input_size,
+                                      max_paths=args.max_paths)
+        else:
+            res = ex.explore(kind, addr)
     if args.json:
         out = dict(res)
         out.pop("input", None)
@@ -95,40 +111,55 @@ def cmd_run(args) -> int:
     if not res.get("found"):
         print(f"[-] no path found ({res.get('reason')})")
         st = res.get("stats", {})
-        print(f"    states={st.get('states')} forks={st.get('forks')} "
-              f"clauses={st.get('clauses')} elapsed={st.get('elapsed')}s")
+        print(f"    stats      : {st}")
         return 1
     if kind == "execve":
-        goal = "execve syscall reached (shell)"
+        goal = "execve syscall reached"
+    elif kind == "bug":
+        bug = res.get("bug", {})
+        goal = f"memory safety violation ({bug.get('kind', 'bug')}) at {res['target']:#x}"
     elif kind == "hijack":
         goal = f"control-flow hijack -> rip = {res['target']:#x}{label_of(image, res['target'])}"
     else:
         goal = f"reach {res['target']:#x}{label_of(image, res['target'])}"
     print(f"[+] PATH FOUND: {goal}")
     print(f"    input      : {res['input_hex']}")
-    if kind == "hijack":
+    if kind == "hijack" and res.get("controlled_offsets"):
         print(f"    controlled : input bytes {res['controlled_offsets']}")
+    if kind == "bug" and res.get("bug", {}).get("detail"):
+        print(f"    detail     : {res['bug']['detail']}")
     if res["concrete"]["status"] == "execve":
         how = "execve syscall reached"
+    elif res["concrete"]["status"] == "bug":
+        how = f"memory safety bug ({res['concrete']['cause']})"
     elif res["concrete"]["visited_goal"]:
         how = f"executed {res['target']:#x}"
     else:
         how = f"crashed at {res['concrete']['pc']:#x} ({res['concrete']['cause']})"
-    print(f"    verified   : {'yes' if res['verified'] else 'NO'} -- concrete x86-64 run {how}")
+    arch_label = getattr(image, "arch", "x86_64").replace("_", "-")
+    print(f"    verified   : {'yes' if res['verified'] else 'NO'} -- concrete {arch_label} run {how}")
     if res["concrete"]["stdout"]:
         print(f"    stdout     : {res['concrete']['stdout']!r}")
     st = res["stats"]
-    print(f"    cost       : {st['states']} states, {st['forks']} forks, "
-          f"{st['feasibility_queries']} feasibility queries, "
-          f"{st['solver']['conflicts']} conflicts, {st['elapsed']}s")
+    if args.engine == "hybrid":
+        print(f"    cost       : {st.get('execs', st.get('fuzz_execs', 0))} fuzz execs, "
+              f"{st.get('edges', 0)} edges, {st.get('concolic_runs', 0)} concolic drills, "
+              f"{st.get('elapsed')}s")
+    else:
+        print(f"    cost       : {st['states']} states, {st['forks']} forks, "
+              f"{st['feasibility_queries']} feasibility queries, "
+              f"{st['solver'].get('conflicts', 0)} conflicts, "
+              f"backend={st.get('backend', 'cdcl')}, {st['elapsed']}s")
     if args.trace:
         cpu = CPU(image, res["input"], record=True)
         cpu.run()
+        is_arm64 = getattr(image, "arch", "x86_64") == "arm64"
         print("    trace      :")
         for pc in cpu.visited[-20:]:
             try:
-                print(f"      {pc:#x}  {x86.decode(cpu.mem, pc)!r}")
-            except x86.DecodeError:
+                ins = arm64.decode(cpu.mem, pc) if is_arm64 else x86.decode(cpu.mem, pc)
+                print(f"      {pc:#x}  {ins!r}")
+            except (x86.DecodeError, arm64.DecodeError):
                 break
     return 0 if res.get("verified") else 1
 
@@ -138,18 +169,102 @@ def cmd_disasm(args) -> int:
     text = image.text_section()
     start = resolve(image, args.start) if args.start else text.addr
     stop = resolve(image, args.stop) if args.stop else text.addr + text.size
-    print("\n".join(x86.disasm(CPU(image).mem, start, stop)))
+    mem = CPU(image).mem
+    if getattr(image, "arch", "x86_64") == "arm64":
+        print("\n".join(arm64.disasm(mem, start, stop)))
+    else:
+        print("\n".join(x86.disasm(mem, start, stop)))
+    return 0
+
+
+def cmd_minimize(args) -> int:
+    image = load(args.binary)
+    kind, addr = parse_goal(image, args.goal)
+    if args.input_hex:
+        raw = bytes.fromhex(args.input_hex)
+        ctrl = []
+    else:
+        if args.engine == "hybrid":
+            res = HybridEngine(image, input_size=args.input_size).explore(kind, addr)
+        else:
+            ex = SymbolicExecutor(image, input_size=args.input_size, backend=args.backend)
+            res = (ex.explore_concolic(kind, addr, input_size=args.input_size)
+                   if args.engine == "concolic" else ex.explore(kind, addr))
+        if not res.get("found"):
+            print(f"[-] no path found ({res.get('reason')})")
+            return 1
+        raw = res["input"]
+        ctrl = res.get("controlled_offsets", [])
+    out = minimize_input(image, raw, kind, addr, controlled_offsets=ctrl)
+    if args.json:
+        j = dict(out)
+        j.pop("minimal_input", None)
+        print(json.dumps(j, indent=2))
+        return 0 if out["verified"] else 1
+    print(f"[+] minimized  : {out['original_len']} B -> {out['minimal_len']} B "
+          f"(trimmed {out.get('trimmed_bytes', 0)} B, zeroed {out.get('zeroed_bytes', 0)} B, "
+          f"{out['replay_runs']} replays)")
+    print(f"    minimal_hex: {out['minimal_hex']}")
+    print(f"    verified   : {'yes' if out['verified'] else 'NO'}")
+    for item in out["active_bytes"]:
+        print(f"      byte[{item['offset']:>2}] = 0x{item['hex']} ({item['ascii']!r})  role={item['role']}")
+    return 0 if out["verified"] else 1
+
+
+def cmd_report(args) -> int:
+    image = load(args.binary)
+    kind, addr = parse_goal(image, args.goal)
+    if args.engine == "hybrid":
+        res = HybridEngine(image, input_size=args.input_size, backend=args.backend).explore(kind, addr)
+    else:
+        ex = SymbolicExecutor(image, input_size=args.input_size, backend=args.backend)
+        res = (ex.explore_concolic(kind, addr, input_size=args.input_size)
+               if args.engine == "concolic" else ex.explore(kind, addr))
+    html_doc = generate_html_report(image, res, kind, addr, engine=args.engine,
+                                    minimize=not args.no_minimize)
+    with open(args.out, "w", encoding="utf-8") as fh:
+        fh.write(html_doc)
+    print(f"[+] HTML report written to {args.out} ({len(html_doc):,} bytes, "
+          f"found={res.get('found')}, verified={res.get('verified')})")
+    return 0 if res.get("found") and res.get("verified") else 1
+
+
+def cmd_mcp(_args) -> int:
+    return serve_stdio()
+
+
+def cmd_ir(args) -> int:
+    image = load(args.binary)
+    start = resolve(image, args.start) if args.start else image.entry
+    cpu = CPU(image)
+    insns, stmts = lift_block(cpu.mem, start, max_insns=args.max_insns)
+    print(f"; block {start:#x} ({len(insns)} insns -> {len(stmts)} IR stmts)")
+    for insn in insns:
+        print(f";   {insn!r}")
+    print(ir_pretty(stmts))
+    if args.summary:
+        s = summarize_block(stmts)
+        print(f"; summary: terminator={s['terminator']} delta_rsp={s['delta_rsp']}")
+        for rname, expr in s["writes"].items():
+            print(f";   {rname} <- {expr}")
     return 0
 
 
 def cmd_info(args) -> int:
     image = load(args.binary)
     print(f"file     : {image.path}")
+    print(f"arch     : {getattr(image, 'arch', 'x86_64')} ({getattr(image, 'abi', 'macho')})")
     print(f"entry    : {image.entry:#x}")
+    if getattr(image, "is_pie", False):
+        print(f"pie_base : {image.pie_base:#x}")
     for seg in image.segments:
         if seg.vmsize:
             print(f"segment  : {seg.name:<12} {seg.vmaddr:#014x} +{seg.vmsize:#x} "
                   f"prot={seg.prot} file={seg.filesize:#x}")
+    if getattr(image, "stub_for", None):
+        print("imports  :")
+        for name, stub in sorted(image.stub_for.items(), key=lambda kv: kv[1]):
+            print(f"  {stub:#014x}  {name} (modeled)")
     print("symbols  :")
     for name, value in sorted(image.symbols.items(), key=lambda kv: kv[1]):
         print(f"  {value:#014x}  {name}")
@@ -218,6 +333,20 @@ def cmd_rop(args) -> int:
 def cmd_fuzz(args) -> int:
     image = load(args.binary)
     kind, addr = parse_goal(image, args.goal)
+    if args.guided:
+        fuzzer = CoverageFuzzer(image, input_size=args.input_size, seed=args.seed)
+        res = fuzzer.run(kind, addr, trials=args.trials)
+        st = res["stats"]
+        if res["found"]:
+            print(f"[+] coverage-guided fuzz HIT ({kind}): input={res['input_hex']}")
+            print(f"    stats: {st['execs']} execs, {st['edges']} edges, "
+                  f"{st['corpus']} corpus, {st['dict_tokens']} cmp tokens, "
+                  f"{st['elapsed']}s ({st['execs_per_sec']:,.0f} exec/s)")
+            return 0
+        print(f"[-] coverage-guided fuzz: {st['execs']} execs, 0 goal hits, "
+              f"{st['edges']} edges, {st['corpus']} corpus, {st['crashes']} crashes, "
+              f"{st['elapsed']}s ({st['execs_per_sec']:,.0f} exec/s)")
+        return 1
     rng = random.Random(args.seed)
     hits = crashes = 0
     t0 = time.perf_counter()
@@ -229,6 +358,9 @@ def cmd_fuzz(args) -> int:
             crashes += 1
         if kind == "reach":
             if addr in cpu.visited:
+                hits += 1
+        elif kind == "bug":
+            if res.status == "bug":
                 hits += 1
         elif addr is None:
             if res.status == "crash":
@@ -244,33 +376,43 @@ def cmd_fuzz(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="sledge",
-        description="Symbolic execution and exploit synthesis for real x86-64 Mach-O binaries.",
+        description="Binary analysis, symbolic/hybrid execution, and memory-safety verification for x86-64 binaries.",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
-    r = sub.add_parser("run", help="symbolically search for a goal")
+    r = sub.add_parser("run", help="symbolically or hybrid-search for a goal")
     r.add_argument("binary")
     r.add_argument("--goal", default="hijack",
-                   help="hijack | hijack:SYMBOL | reach:SYMBOL | execve")
-    r.add_argument("--engine", choices=("sym", "concolic"), default="sym",
-                   help="sym: fork explorer; concolic: model-guided addresses")
+                   help="hijack | hijack:SYMBOL | reach:SYMBOL | bug | execve")
+    r.add_argument("--engine", choices=("sym", "concolic", "hybrid"), default="sym",
+                   help="sym: fork explorer; concolic: model-guided; hybrid: coverage fuzz + concolic")
+    r.add_argument("--backend", choices=("cdcl", "z3", "auto"), default="cdcl",
+                   help="constraint solver backend")
     r.add_argument("--max-paths", type=int, default=2000)
     r.add_argument("--input-size", type=int, default=64)
     r.add_argument("--max-states", type=int, default=200_000)
     r.add_argument("--max-steps", type=int, default=200_000)
     r.add_argument("--time-limit", type=float, default=None)
+    r.add_argument("--seed", type=int, default=0)
     r.add_argument("--trace", action="store_true")
     r.add_argument("--json", action="store_true")
     r.add_argument("--no-prune", action="store_true")
     r.set_defaults(func=cmd_run)
 
-    d = sub.add_parser("disasm", help="disassemble the __TEXT segment")
+    d = sub.add_parser("disasm", help="disassemble the text section")
     d.add_argument("binary")
     d.add_argument("--start")
     d.add_argument("--stop")
     d.set_defaults(func=cmd_disasm)
 
-    i = sub.add_parser("info", help="segments, entry point and symbols")
+    ir_p = sub.add_parser("ir", help="lift a basic block to Micro-IR and summarize semantics")
+    ir_p.add_argument("binary")
+    ir_p.add_argument("--start", help="symbol name or hex address (default: entry)")
+    ir_p.add_argument("--max-insns", type=int, default=32)
+    ir_p.add_argument("--summary", action="store_true", help="print algebraic block summary")
+    ir_p.set_defaults(func=cmd_ir)
+
+    i = sub.add_parser("info", help="segments, entry point, imports and symbols")
     i.add_argument("binary")
     i.set_defaults(func=cmd_info)
 
@@ -281,9 +423,11 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--json", action="store_true")
     rp.set_defaults(func=cmd_rop)
 
-    f = sub.add_parser("fuzz", help="random search baseline")
+    f = sub.add_parser("fuzz", help="coverage-guided or random fuzzing")
     f.add_argument("binary")
     f.add_argument("--goal", default="reach:win")
+    f.add_argument("--guided", action="store_true",
+                   help="enable edge-coverage + CMP-dictionary guided fuzzing")
     f.add_argument("--trials", type=int, default=100_000)
     f.add_argument("--input-size", type=int, default=64)
     f.add_argument("--seed", type=int, default=0)
@@ -295,6 +439,29 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--input-size", type=int, default=64)
     x.add_argument("--seed", type=int, default=1)
     x.set_defaults(func=cmd_diff)
+
+    m = sub.add_parser("minimize", help="Delta Debugging minimization and per-byte role attribution")
+    m.add_argument("binary")
+    m.add_argument("--goal", default="reach:win")
+    m.add_argument("--input-hex", help="existing hex input (otherwise runs solver first)")
+    m.add_argument("--engine", choices=("sym", "concolic", "hybrid"), default="sym")
+    m.add_argument("--backend", choices=("cdcl", "z3", "auto"), default="cdcl")
+    m.add_argument("--input-size", type=int, default=64)
+    m.add_argument("--json", action="store_true")
+    m.set_defaults(func=cmd_minimize)
+
+    rep = sub.add_parser("report", help="generate a standalone interactive HTML analysis report")
+    rep.add_argument("binary")
+    rep.add_argument("--goal", default="reach:win")
+    rep.add_argument("--engine", choices=("sym", "concolic", "hybrid"), default="sym")
+    rep.add_argument("--backend", choices=("cdcl", "z3", "auto"), default="cdcl")
+    rep.add_argument("--input-size", type=int, default=64)
+    rep.add_argument("--out", default="sledge_report.html")
+    rep.add_argument("--no-minimize", action="store_true")
+    rep.set_defaults(func=cmd_report)
+
+    mcp_p = sub.add_parser("mcp", help="run JSON-RPC 2.0 MCP server over stdio")
+    mcp_p.set_defaults(func=cmd_mcp)
     return p
 
 
