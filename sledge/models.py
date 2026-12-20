@@ -128,13 +128,18 @@ def dispatch_concrete(cpu, name: str) -> str | None:
 
     if name == "__libc_start_main":
         # rdi = main; set argc=1, argv=NULL, push synthetic exit return
-        exit_stub = getattr(cpu.image, "stub_for", {}).get("exit", 0)
+        stubs = getattr(cpu.image, "stub_for", {})
+        exit_stub = stubs.get("_sledge_exit") or stubs.get("exit", 0)
         cpu.regs[7] = 1
         cpu.regs[6] = 0
         cpu.regs[2] = 0
         cpu._push(exit_stub)
         cpu.rip = rdi
         return None
+
+    if name == "_sledge_exit":
+        cpu.exit_code = cpu.regs[0] & 0xFFFFFFFF
+        return "exit"
 
     if name in ("exit", "_exit"):
         cpu.exit_code = rdi & 0xFFFFFFFF
@@ -169,7 +174,7 @@ def dispatch_concrete(cpu, name: str) -> str | None:
     elif name == "free":
         cpu.heap.free(rdi)
         cpu.regs[0] = 0
-    elif name == "read":
+    elif name in ("read", "__read_chk"):
         cpu.heap.check_access(rsi, rdx, is_write=True)
         cpu._sys_read(rdi, rsi, rdx)
     elif name == "write":
@@ -211,7 +216,7 @@ def dispatch_concrete(cpu, name: str) -> str | None:
         s = _read_cstr_concrete(cpu, rdi)
         cpu.stdout += s
         cpu.regs[0] = len(s)
-    elif name in ("memcpy", "memmove"):
+    elif name in ("memcpy", "memmove", "__memcpy_chk", "__memmove_chk"):
         n = rdx & MASK64
         if n:
             cpu.heap.check_access(rsi, n, is_write=False)
@@ -219,7 +224,7 @@ def dispatch_concrete(cpu, name: str) -> str | None:
             blob = cpu.mem.read(rsi, n)
             cpu.mem.write(rdi, blob)
         cpu.regs[0] = rdi
-    elif name == "memset":
+    elif name in ("memset", "__memset_chk"):
         n = rdx & MASK64
         if n:
             cpu.heap.check_access(rdi, n, is_write=True)
@@ -282,7 +287,8 @@ def dispatch_symbolic(ex, st, name: str, goal: str, extra_addr):
 
     if name == "__libc_start_main":
         main_addr = ex._addr(rdi, st)
-        exit_stub = getattr(ex.image, "stub_for", {}).get("exit", 0)
+        stubs = getattr(ex.image, "stub_for", {})
+        exit_stub = stubs.get("_sledge_exit") or stubs.get("exit", 0)
         st.regs[7] = _c(1)
         st.regs[6] = _c(0)
         st.regs[2] = _c(0)
@@ -290,7 +296,7 @@ def dispatch_symbolic(ex, st, name: str, goal: str, extra_addr):
         st.rip = main_addr
         return None
 
-    if name in ("exit", "_exit"):
+    if name in ("exit", "_exit", "_sledge_exit"):
         return ("halt", None)
 
     if name == "__stack_chk_fail":
@@ -311,7 +317,7 @@ def dispatch_symbolic(ex, st, name: str, goal: str, extra_addr):
         ptr = ex._addr(rdi, st)
         st.heap.free(ptr)
         st.regs[0] = _c(0)
-    elif name == "read":
+    elif name in ("read", "__read_chk"):
         fd = ex._addr(rdi, st)
         buf = ex._addr(rsi, st)
         count = ex._addr(rdx, st)
@@ -350,7 +356,7 @@ def dispatch_symbolic(ex, st, name: str, goal: str, extra_addr):
         st.regs[0] = rdi
     elif name in ("puts", "printf"):
         st.regs[0] = _c(0)
-    elif name in ("memcpy", "memmove"):
+    elif name in ("memcpy", "memmove", "__memcpy_chk", "__memmove_chk"):
         dst = ex._addr(rdi, st)
         src = ex._addr(rsi, st)
         n = ex._addr(rdx, st)
@@ -363,7 +369,7 @@ def dispatch_symbolic(ex, st, name: str, goal: str, extra_addr):
             for i, b in enumerate(tmp):
                 st.mem[dst + i] = b
         st.regs[0] = rdi
-    elif name == "memset":
+    elif name in ("memset", "__memset_chk"):
         dst = ex._addr(rdi, st)
         val = bv.b_extract(rsi, 7, 0)
         n = ex._addr(rdx, st)

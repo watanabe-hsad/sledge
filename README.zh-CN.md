@@ -21,9 +21,11 @@ Sledge 集成了零依赖的全栈二进制分析能力（双架构加载器与�
 - **三引擎协同**：分叉式符号执行（`--engine sym`）、带完整路径约束的 Concolic 执行（`--engine concolic`），以及 Driller 风格的 **覆盖率引导 Fuzzing + 定向 Concolic 钻探混合引擎**（`--engine hybrid`）。
 - **覆盖真实二进制格式**：支持 64 位 Mach-O（`x86_64` 与 `arm64`）、静态 ELF64（`ET_EXEC`）以及 **PIE/动态链接 ELF64（`ET_DYN`）**（自动重定位与 `.dynsym`/`.rela.plt` GOT 桩拦截）。
 - **Shadow Heap 与 libc 语义模型**：内置 `malloc`/`calloc`/`realloc`/`free`、内存/字符串函数及 TLS `fs:0x28` 栈 Canary 模型，自动检出并验证 **堆越界读写（OOB）、释放后重用（UAF）、双重释放（Double Free）与栈 Canary 破坏**（`--goal bug`）。
-- **统一位向量 Micro-IR**：将 x86-64 基本块提升为正交微操作 IR，并自动计算代数级寄存器转移方程与 `delta_rsp`（`sledge ir --summary`）。
+- **统一双架构 Micro-IR**：同时将 **x86-64 与 ARM64** 基本块提升为同一套正交位向量 IR，自动计算代数级寄存器转移方程与栈偏移（`sledge ir --summary`），并与双架构具体 CPU 做逐指令位精确差分证明。
+- **零求解器动态污点与有界符号内存**：毫秒级逐字节污点追踪（`sledge taint`，精准定位影响分支、地址与间接控制流的输入偏移），并支持在分叉模式下按需启用有界 ITE 符号数组读取（`--sym-mem`）。
+- **五重独立验证 Oracle**：`objdump` 指令边界对齐、真机硬件 CPU 差分（Apple Silicon / Rosetta / Linux）、具体解释器回放、**真实 `gcc -fPIE -pie` 动态二进制与真机 AddressSanitizer（ASan）交叉校验**，以及 **Micro-IR vs CPU 位精确等价差分**。
 - **可插拔求解器后端**：内置零依赖确定性 CDCL SAT 求解器（严格维护 `learnt[1]` 不变量的 2WL、1-UIP 冲突学习、LBD 子句回收、VSIDS、Luby 重启、增量 Assumptions），同时支持无缝切换 **Z3 SMT 后端**（`--backend auto|cdcl|z3`）。
-- **输入最小化、交互战报与 MCP Server**：内置 Delta Debugging + 逐字节角色归因（`sledge minimize`）、离线单文件交互式 HTML 报告（`sledge report`）以及零依赖 JSON-RPC 2.0 **MCP Server**（`sledge mcp`）。
+- **输入最小化、交互战报与 MCP Server**：内置 Delta Debugging + 逐字节角色归因（`sledge minimize`）、离线单文件交互式 HTML 报告（`sledge report`）以及零依赖 JSON-RPC 2.0 **MCP Server**（`sledge mcp`，7 个工具）。
 
 ---
 
@@ -104,6 +106,25 @@ $ python3 -m sledge report targets/bin/license --goal reach:win --engine hybrid 
 - **Micro-IR 提升与代数摘要视图**
 - **Shadow Heap 内存审计表**（chunk 基址、大小、`LIVE`/`FREED` 状态及 OOB/UAF 精确告警）
 
+### 5. 零求解器逐字节动态污点（`sledge taint`）与有界 ITE 符号内存（`--sym-mem`）
+
+```console
+$ python3 -m sledge taint targets/bin/stack_smash \
+    --input-hex 28414141414141414141414141414141414141414141414141d002000001000000
+[+] taint trace (x86_64): 633 steps, status=halt, 0.0066s
+    tainted branches     : 41
+      0x1000003ec jae    taken=False <- bytes [0]
+    tainted control flow : 1
+      0x1000003c6 ret   target=0x1000002d0 <- bytes [25, 26, 27, 28, 29, 30, 31, 32]
+    byte influence       : 9 active input offsets (byte[0]->branch, byte[25..32]->control_flow)
+
+$ python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --sym-mem --input-size 72
+[+] PATH FOUND: control-flow hijack -> rip = 0x401028 (win)
+    verified   : yes -- concrete x86-64 run executed 0x401028
+    stdout     : 'FLAG{symaddr}\n'
+    cost       : 1 states, 0 forks, 65 feasibility queries, 26 conflicts, backend=cdcl, 0.0321s
+```
+
 ---
 
 ## 系统架构
@@ -158,7 +179,19 @@ flowchart LR
 }
 ```
 
-提供 6 个标准 MCP 工具：`sledge_info`、`sledge_disasm`、`sledge_ir`、`sledge_run`、`sledge_minimize`、`sledge_report`。
+提供 7 个标准 MCP 工具：`sledge_info`、`sledge_disasm`、`sledge_ir`（支持 x86-64 与 ARM64）、`sledge_taint`、`sledge_run`、`sledge_minimize`、`sledge_report`。
+
+---
+
+## 五重独立验证 Oracle
+
+| Oracle | 覆盖范围 | 验证结果 |
+|---|---|---|
+| 1. `objdump` / `llvm-objdump` | x86-64 与 ARM64 目标的全部指令边界 | 100% 精确一致 |
+| 2. 真机硬件 CPU | Apple Silicon ARM64（`sledge diff`）、Rosetta x86-64、原生 Linux x86-64 | 100% 一致 |
+| 3. 具体解释器回放 | `sym`、`concolic`、`hybrid`、`rop`、`minimize` 的每条结论 | 强制 `verified=yes` |
+| 4. 真实 GCC PIE + AddressSanitizer | CI 编译未插桩 `gcc -fPIE -pie` 靶标（`targets/linux/pie/`）对比 `-fsanitize=address` | `ShadowHeap` 与真机 ASan 报告 100% 匹配（`heap-buffer-overflow` / `heap-use-after-free` / `double-free`） |
+| 5. Micro-IR vs CPU 位精确差分 | `ir.exec_ir_concrete()` 对比 `CPU` 与 `Arm64CPU`（`tests/test_ir_diff.py`） | x86-64 与 ARM64 寄存器、标志位与 PC 逐位一致 |
 
 ---
 
@@ -192,8 +225,9 @@ pip install -e ".[z3]"       # 可选：启用 Z3 SMT 后端
 ```bash
 python3 -m sledge info     <binary>                                        # 架构、段信息、PIE、GOT 导入与符号表
 python3 -m sledge disasm   <binary> [--start SYM]                          # 反汇编 x86-64 或 ARM64 代码段
-python3 -m sledge ir       <binary> [--start SYM] --summary                # 提升 x86-64 到 Micro-IR 并打印代数摘要
-python3 -m sledge run      <binary> --goal reach:win --engine hybrid       # sym | concolic | hybrid (--backend cdcl|z3|auto)
+python3 -m sledge ir       <binary> [--start SYM] --summary                # 提升 x86-64 或 ARM64 到 Micro-IR 并打印摘要
+python3 -m sledge taint    <binary> --input-hex <hex>                      # 零求解器逐字节动态污点追踪
+python3 -m sledge run      <binary> --goal reach:win --engine hybrid       # sym | concolic | hybrid (--backend cdcl|z3|auto --sym-mem)
 python3 -m sledge run      <pie.elf> --goal bug --engine hybrid            # Shadow Heap OOB/UAF/Double-Free/Canary 检测
 python3 -m sledge minimize <binary> --goal hijack:win                      # Delta Debugging 最小化与字节归因
 python3 -m sledge report   <binary> --goal reach:win --out report.html     # 生成离线交互式 HTML 报告
@@ -210,8 +244,8 @@ python3 -m sledge mcp                                                      # 启
 |---|---|
 | `sledge/macho.py`、`sledge/elf.py`、`sledge/loader.py` | 64 位 Mach-O（`x86_64`/`arm64`）、静态 ELF64 与 PIE/动态 ELF64 加载器 |
 | `sledge/x86.py`、`sledge/arm64.py` | 显式失败的 x86-64 与 AArch64 指令解码器 |
-| `sledge/ir.py`、`sledge/lift_x86.py` | 统一位向量 Micro-IR、x86-64 提升器与基本块代数摘要器 |
-| `sledge/cpu.py`、`sledge/arm64_exec.py` | 位精确 x86-64 / ARM64 具体与符号引擎（内置边覆盖率与 CMP 反馈） |
+| `sledge/ir.py`、`sledge/lift_x86.py`、`sledge/lift_arm64.py` | 双架构位向量 Micro-IR、x86-64/ARM64 提升器、具体 IR 解释器与基本块代数摘要器 |
+| `sledge/cpu.py`、`sledge/arm64_exec.py`、`sledge/taint.py` | 位精确 x86-64 / ARM64 具体与符号引擎及零求解器动态污点追踪器 |
 | `sledge/memory.py`、`sledge/models.py` | 写时拷贝分页内存（`CoWMemory`）、libc 语义模型与 `ShadowHeap` |
 | `sledge/bv.py`、`sledge/bitblast.py`、`sledge/sat.py`、`sledge/solver.py` | Hash-consed BV DAG、Tseitin 位爆破、CDCL 求解器（2WL+1-UIP+LBD）与 `SolverBackend` |
 | `sledge/sym.py`、`sledge/hybrid.py` | 符号/Concolic 引擎、`CoverageFuzzer` 与 Driller 风格 `HybridEngine` |

@@ -173,7 +173,7 @@ class DynamicPIEAndShadowHeapTest(unittest.TestCase):
         img = self._load_elf(bytes(c), ["malloc", "read", "exit"])
         self.assertTrue(img.is_pie)
         self.assertEqual(img.pie_base, PIE_BASE)
-        self.assertEqual(set(img.stub_for.keys()), {"malloc", "read", "exit"})
+        self.assertTrue({"malloc", "read", "exit"} <= set(img.stub_for.keys()))
 
         res = SymbolicExecutor(img, input_size=32).explore("bug")
         self.assertTrue(res["found"])

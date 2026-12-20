@@ -13,13 +13,14 @@ from __future__ import annotations
 import json
 import sys
 
-from . import __version__, arm64, ir, lift_x86, x86
+from . import __version__, arm64, ir, lift_arm64, lift_x86, x86
 from .cpu import CPU
 from .hybrid import HybridEngine
 from .loader import load
 from .minimize import minimize_input
 from .report import generate_html_report
 from .sym import SymbolicExecutor
+from .taint import trace_taint
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -48,7 +49,7 @@ TOOLS = [
     },
     {
         "name": "sledge_ir",
-        "description": "Lift an x86-64 basic block to Sledge Micro-IR and compute its algebraic register/stack-delta summary.",
+        "description": "Lift an x86-64 or ARM64 basic block to Sledge Micro-IR and compute its algebraic register/stack-delta summary.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -57,6 +58,19 @@ TOOLS = [
                 "max_insns": {"type": "integer", "default": 32},
             },
             "required": ["binary"],
+        },
+    },
+    {
+        "name": "sledge_taint",
+        "description": "Run zero-solver byte-level dynamic taint tracking on an x86-64 or ARM64 binary to see which input offsets influence branches, addresses, and control flow.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": {"type": "string"},
+                "input_hex": {"type": "string", "description": "Hex-encoded input bytes to trace"},
+                "max_steps": {"type": "integer", "default": 100000},
+            },
+            "required": ["binary", "input_hex"],
         },
     },
     {
@@ -150,13 +164,17 @@ def _call_tool(name: str, args: dict) -> dict:
 
     if name == "sledge_ir":
         img = load(args["binary"])
-        if getattr(img, "arch", "x86_64") != "x86_64":
-            return {"error": "Micro-IR lifter currently supports x86_64 binaries"}
+        arch = getattr(img, "arch", "x86_64")
         start = _resolve(img, args["start"]) if args.get("start") else img.entry
-        insns, stmts = lift_x86.lift_block(CPU(img).mem, start,
-                                           max_insns=int(args.get("max_insns", 32)))
-        summary = ir.summarize_block(stmts)
+        max_insns = int(args.get("max_insns", 32))
+        mem = CPU(img).mem
+        if arch == "arm64":
+            insns, stmts = lift_arm64.lift_block(mem, start, max_insns=max_insns)
+        else:
+            insns, stmts = lift_x86.lift_block(mem, start, max_insns=max_insns)
+        summary = ir.summarize_block(stmts, arch=arch)
         return {
+            "arch": arch,
             "start": hex(start),
             "insns": [repr(i) for i in insns],
             "ir": [str(s) for s in stmts],
@@ -164,6 +182,11 @@ def _call_tool(name: str, args: dict) -> dict:
             "delta_rsp": summary["delta_rsp"],
             "writes": {k: str(v) for k, v in summary["writes"].items()},
         }
+
+    if name == "sledge_taint":
+        img = load(args["binary"])
+        data = bytes.fromhex(args["input_hex"])
+        return trace_taint(img, data, max_steps=int(args.get("max_steps", 100_000)))
 
     if name == "sledge_run":
         img = load(args["binary"])

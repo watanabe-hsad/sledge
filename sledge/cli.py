@@ -15,12 +15,14 @@ import shutil
 from .cpu import CPU
 from .hybrid import CoverageFuzzer, HybridEngine
 from .ir import pretty as ir_pretty, summarize_block
-from .lift_x86 import lift_block
+from .lift_arm64 import lift_block as lift_arm64_block
+from .lift_x86 import lift_block as lift_x86_block
 from .loader import load
 from .mcp_server import serve_stdio
 from .minimize import minimize_input
 from .report import generate_html_report
 from .sym import SymbolicExecutor
+from .taint import trace_taint
 from .rop import synthesize_execve, describe
 from . import arm64, x86
 
@@ -97,7 +99,8 @@ def cmd_run(args) -> int:
         ex = SymbolicExecutor(image, max_states=args.max_states,
                               max_steps=args.max_steps, time_limit=args.time_limit,
                               trace=args.trace, prune=not args.no_prune,
-                              input_size=args.input_size, backend=args.backend)
+                              input_size=args.input_size, backend=args.backend,
+                              symbolic_memory=getattr(args, "sym_mem", False))
         if args.engine == "concolic":
             res = ex.explore_concolic(kind, addr, input_size=args.input_size,
                                       max_paths=args.max_paths)
@@ -235,18 +238,49 @@ def cmd_mcp(_args) -> int:
 
 def cmd_ir(args) -> int:
     image = load(args.binary)
+    arch = getattr(image, "arch", "x86_64")
     start = resolve(image, args.start) if args.start else image.entry
     cpu = CPU(image)
-    insns, stmts = lift_block(cpu.mem, start, max_insns=args.max_insns)
-    print(f"; block {start:#x} ({len(insns)} insns -> {len(stmts)} IR stmts)")
+    if arch == "arm64":
+        insns, stmts = lift_arm64_block(cpu.mem, start, max_insns=args.max_insns)
+    else:
+        insns, stmts = lift_x86_block(cpu.mem, start, max_insns=args.max_insns)
+    print(f"; block {start:#x} ({arch}: {len(insns)} insns -> {len(stmts)} IR stmts)")
     for insn in insns:
         print(f";   {insn!r}")
     print(ir_pretty(stmts))
     if args.summary:
-        s = summarize_block(stmts)
-        print(f"; summary: terminator={s['terminator']} delta_rsp={s['delta_rsp']}")
+        s = summarize_block(stmts, arch=arch)
+        sp_lbl = "delta_sp" if arch == "arm64" else "delta_rsp"
+        print(f"; summary: terminator={s['terminator']} {sp_lbl}={s['delta_rsp']}")
         for rname, expr in s["writes"].items():
             print(f";   {rname} <- {expr}")
+    return 0
+
+
+def cmd_taint(args) -> int:
+    image = load(args.binary)
+    data = bytes.fromhex(args.input_hex) if args.input_hex else b"A" * args.input_size
+    res = trace_taint(image, data, max_steps=args.max_steps)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(f"[+] taint trace ({res['arch']}): {res['steps']} steps, status={res['status']}, {res['elapsed']}s")
+    print(f"    tainted branches     : {len(res['tainted_branches'])}")
+    for b in res["tainted_branches"][:8]:
+        print(f"      {b['pc']:#x} {b['op']:<6} taken={b['taken']} <- bytes {b['offsets']}")
+    if res["tainted_addresses"]:
+        print(f"    tainted addresses    : {len(res['tainted_addresses'])}")
+        for a in res["tainted_addresses"][:8]:
+            print(f"      {a['pc']:#x} addr={a['resolved']:#x} <- bytes {a['offsets']}")
+    if res["tainted_control_flow"]:
+        print(f"    tainted control flow : {len(res['tainted_control_flow'])}")
+        for c in res["tainted_control_flow"][:8]:
+            print(f"      {c['pc']:#x} {c['op']:<5} target={c['resolved']:#x} <- bytes {c['offsets']}")
+    if res["byte_influence"]:
+        print(f"    byte influence       : {len(res['byte_influence'])} active input offsets")
+        for off, roles in list(res["byte_influence"].items())[:16]:
+            print(f"      byte[{off:>2}] -> {', '.join(roles)}")
     return 0
 
 
@@ -397,6 +431,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--trace", action="store_true")
     r.add_argument("--json", action="store_true")
     r.add_argument("--no-prune", action="store_true")
+    r.add_argument("--sym-mem", action="store_true",
+                   help="enable bounded ITE symbolic memory reads in fork mode")
     r.set_defaults(func=cmd_run)
 
     d = sub.add_parser("disasm", help="disassemble the text section")
@@ -459,6 +495,14 @@ def build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--out", default="sledge_report.html")
     rep.add_argument("--no-minimize", action="store_true")
     rep.set_defaults(func=cmd_report)
+
+    t_p = sub.add_parser("taint", help="zero-solver byte-level dynamic taint analysis")
+    t_p.add_argument("binary")
+    t_p.add_argument("--input-hex", help="hex input bytes to trace")
+    t_p.add_argument("--input-size", type=int, default=64)
+    t_p.add_argument("--max-steps", type=int, default=100_000)
+    t_p.add_argument("--json", action="store_true")
+    t_p.set_defaults(func=cmd_taint)
 
     mcp_p = sub.add_parser("mcp", help="run JSON-RPC 2.0 MCP server over stdio")
     mcp_p.set_defaults(func=cmd_mcp)

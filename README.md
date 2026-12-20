@@ -21,9 +21,11 @@ Sledge pairs a compact, zero-dependency execution stack (Mach-O & static/PIE ELF
 - **Three Exploration Engines**: fork-based symbolic execution (`--engine sym`), sound model-guided concolic execution (`--engine concolic`), and Driller-style **coverage-guided fuzzing + targeted concolic drilling** (`--engine hybrid`).
 - **Real Binary Formats**: 64-bit Mach-O (`x86_64` & `arm64`), static ELF64 (`ET_EXEC`), and **PIE/dynamic ELF64 (`ET_DYN`)** with `.dynsym`/`.rela.plt` relocation and synthetic PLT/GOT stub binding.
 - **Shadow Heap & Libc Semantic Models**: models `malloc`/`calloc`/`realloc`/`free`, string/memory routines, and TLS `fs:0x28` stack canaries to catch real **heap OOB, UAF, double-free, and stack-canary corruption** (`--goal bug`).
-- **Unified Micro-IR**: lifts x86-64 basic blocks into orthogonal bit-vector IR with algebraic register/stack-delta summarization (`sledge ir --summary`).
+- **Unified Dual-Architecture Micro-IR**: lifts both **x86-64 and ARM64** basic blocks into the same orthogonal bit-vector IR with algebraic register/stack-delta summarization (`sledge ir --summary`) — differentially verified bit-exact against both concrete CPUs.
+- **Zero-Solver Dynamic Taint & Bounded Symbolic Memory**: millisecond byte-level provenance tracking across branches, addresses, and indirect control flow (`sledge taint`), plus opt-in bounded ITE symbolic array reads in fork mode (`--sym-mem`).
+- **Five Independent Verification Oracles**: `objdump` instruction boundaries, real hardware CPU differential testing (Apple Silicon / Rosetta / Linux), concrete replay, **real GCC-compiled PIE binaries cross-verified against AddressSanitizer (`-fsanitize=address`)**, and **Micro-IR vs CPU bit-exact equivalence**.
 - **Pluggable Constraint Solver**: deterministic built-in CDCL SAT solver (2-watched-literals with `learnt[1]` invariant, 1-UIP, LBD clause reduction, VSIDS, Luby restarts, incremental assumptions) plus an optional **Z3 SMT backend** (`--backend auto|cdcl|z3`).
-- **Input Minimization, Visual Reports & MCP Server**: built-in Delta Debugging + per-byte role attribution (`sledge minimize`), offline interactive HTML CFG & byte-heatmap reports (`sledge report`), and a zero-dependency JSON-RPC 2.0 **MCP server** (`sledge mcp`).
+- **Input Minimization, Visual Reports & MCP Server**: built-in Delta Debugging + per-byte role attribution (`sledge minimize`), offline interactive HTML CFG & byte-heatmap reports (`sledge report`), and a zero-dependency JSON-RPC 2.0 **MCP server** (`sledge mcp`, 7 tools).
 
 ---
 
@@ -104,6 +106,25 @@ Generates a self-contained dark-mode HTML file containing:
 - Lifted **Micro-IR & algebraic block summary**
 - **Shadow Heap audit table** (`LIVE`/`FREED` chunks and exact OOB/UAF/double-free violation details)
 
+### 5. Zero-Solver Byte-Level Taint Tracking (`sledge taint`) & Bounded Symbolic Memory (`--sym-mem`)
+
+```console
+$ python3 -m sledge taint targets/bin/stack_smash \
+    --input-hex 28414141414141414141414141414141414141414141414141d002000001000000
+[+] taint trace (x86_64): 633 steps, status=halt, 0.0066s
+    tainted branches     : 41
+      0x1000003ec jae    taken=False <- bytes [0]
+    tainted control flow : 1
+      0x1000003c6 ret   target=0x1000002d0 <- bytes [25, 26, 27, 28, 29, 30, 31, 32]
+    byte influence       : 9 active input offsets (byte[0]->branch, byte[25..32]->control_flow)
+
+$ python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --sym-mem --input-size 72
+[+] PATH FOUND: control-flow hijack -> rip = 0x401028 (win)
+    verified   : yes -- concrete x86-64 run executed 0x401028
+    stdout     : 'FLAG{symaddr}\n'
+    cost       : 1 states, 0 forks, 65 feasibility queries, 26 conflicts, backend=cdcl, 0.0321s
+```
+
 ---
 
 ## Architecture
@@ -158,7 +179,19 @@ Run `python3 -m sledge mcp` to expose Sledge over stdio (JSON-RPC 2.0) to any MC
 }
 ```
 
-Exposed tools: `sledge_info`, `sledge_disasm`, `sledge_ir`, `sledge_run`, `sledge_minimize`, `sledge_report`.
+Exposed tools: `sledge_info`, `sledge_disasm`, `sledge_ir` (x86-64 & ARM64), `sledge_taint`, `sledge_run`, `sledge_minimize`, `sledge_report`.
+
+---
+
+## Five Independent Verification Oracles
+
+| Oracle | Scope | Verification |
+|---|---|---|
+| 1. `objdump` / `llvm-objdump` | Every instruction boundary across x86-64 & ARM64 targets | 100% exact match |
+| 2. Real Hardware CPU | Apple Silicon ARM64 (`sledge diff`), Rosetta x86-64, native Linux x86-64 | 100% exact match |
+| 3. Concrete Replay | Every finding from `sym`, `concolic`, `hybrid`, `rop`, `minimize` | Mandatory `verified=yes` |
+| 4. Real GCC PIE + AddressSanitizer | Uninstrumented `gcc -fPIE -pie` binaries (`targets/linux/pie/`) vs `-fsanitize=address` in CI | `ShadowHeap` matches real ASan (`heap-buffer-overflow`, `heap-use-after-free`, `double-free`) |
+| 5. Micro-IR vs CPU Differential | `ir.exec_ir_concrete()` vs `CPU` & `Arm64CPU` (`tests/test_ir_diff.py`) | Bit-exact GPRs, flags & PC across x86-64 & ARM64 |
 
 ---
 
@@ -192,8 +225,9 @@ pip install -e ".[z3]"       # Optional Z3 SMT backend
 ```bash
 python3 -m sledge info     <binary>                                        # Arch, segments, PIE, GOT imports, symbols
 python3 -m sledge disasm   <binary> [--start SYM]                          # Disassemble x86-64 or ARM64
-python3 -m sledge ir       <binary> [--start SYM] --summary                # Lift x86-64 to Micro-IR + block summary
-python3 -m sledge run      <binary> --goal reach:win --engine hybrid       # sym | concolic | hybrid (--backend cdcl|z3|auto)
+python3 -m sledge ir       <binary> [--start SYM] --summary                # Lift x86-64 or ARM64 to Micro-IR + summary
+python3 -m sledge taint    <binary> --input-hex <hex>                      # Zero-solver byte-level taint analysis
+python3 -m sledge run      <binary> --goal reach:win --engine hybrid       # sym | concolic | hybrid (--backend cdcl|z3|auto --sym-mem)
 python3 -m sledge run      <pie.elf> --goal bug --engine hybrid            # Shadow Heap OOB/UAF/double-free/canary
 python3 -m sledge minimize <binary> --goal hijack:win                      # Delta Debugging + per-byte attribution
 python3 -m sledge report   <binary> --goal reach:win --out report.html     # Self-contained interactive HTML report
@@ -210,8 +244,8 @@ python3 -m sledge mcp                                                      # Sta
 |---|---|
 | `sledge/macho.py`, `sledge/elf.py`, `sledge/loader.py` | 64-bit Mach-O (`x86_64`/`arm64`), static ELF64 & PIE/dynamic ELF64 loader |
 | `sledge/x86.py`, `sledge/arm64.py` | Explicit-failure x86-64 and AArch64 instruction decoders |
-| `sledge/ir.py`, `sledge/lift_x86.py` | Unified bit-vector Micro-IR, x86-64 lifter, and algebraic block summarizer |
-| `sledge/cpu.py`, `sledge/arm64_exec.py` | Bit-exact concrete & symbolic x86-64 / ARM64 engines with coverage & CMP instrumentation |
+| `sledge/ir.py`, `sledge/lift_x86.py`, `sledge/lift_arm64.py` | Dual-arch bit-vector Micro-IR, x86-64/ARM64 lifters, concrete IR evaluator, and block summarizer |
+| `sledge/cpu.py`, `sledge/arm64_exec.py`, `sledge/taint.py` | Bit-exact concrete/symbolic x86-64 & ARM64 engines and zero-solver dynamic taint tracker |
 | `sledge/memory.py`, `sledge/models.py` | Copy-on-Write paged memory (`CoWMemory`), libc semantic models, and `ShadowHeap` |
 | `sledge/bv.py`, `sledge/bitblast.py`, `sledge/sat.py`, `sledge/solver.py` | Hash-consed BV DAG, Tseitin bit-blaster, CDCL SAT solver (2WL+1-UIP+LBD), and `SolverBackend` |
 | `sledge/sym.py`, `sledge/hybrid.py` | Symbolic/concolic explorer, `CoverageFuzzer`, and Driller-style `HybridEngine` |

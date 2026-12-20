@@ -116,6 +116,10 @@ class Arm64Insn:
             return f"{self.addr:#x}: {self.op:<10} {_rname(self.rd, self.w)}, #{self.imm:#x}{sh}"
         if self.op in ("adr", "adrp"):
             return f"{self.addr:#x}: {self.op:<10} {_rname(self.rd, 64)}, {self.imm:#x}"
+        if self.op in ("add_imm", "sub_imm"):
+            sp_rd = not self.set_flags
+            return (f"{self.addr:#x}: {self.op:<10} {_rname(self.rd, self.w, sp=sp_rd)}, "
+                    f"{_rname(self.rn, self.w, sp=True)}, #{self.imm:#x}")
         return f"{self.addr:#x}: {self.op:<10} {_rname(self.rd, self.w)}, {_rname(self.rn, self.w)}, #{self.imm:#x}"
 
 

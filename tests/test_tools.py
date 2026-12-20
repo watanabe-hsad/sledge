@@ -50,7 +50,7 @@ class MinimizerAndReportTest(unittest.TestCase):
         self.assertIn("<!DOCTYPE html>", doc)
         self.assertIn("Input Byte Attribution Heatmap", doc)
         self.assertIn("<svg class=\"cfg-svg\"", doc)
-        self.assertIn("Micro-IR Lift & Algebraic Summary", doc)
+        self.assertIn("Micro-IR Lift &amp; Algebraic Summary", doc)
         self.assertIn("VERIFIED", doc)
 
 

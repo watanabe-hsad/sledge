@@ -31,10 +31,17 @@ jobs:
         run: |
           python3 -m sledge run targets/bin/license --goal reach:win --engine hybrid --input-size 16
           python3 -m sledge ir targets/bin/license --start win --summary
-      - name: demo (ARM64 hybrid & stack)
+      - name: demo (ARM64 hybrid, stack & Micro-IR)
         run: |
           python3 -m sledge run targets/arm64/bin/license_arm64 --goal reach:win --engine hybrid --input-size 16
           python3 -m sledge run targets/arm64/bin/stack_arm64 --goal hijack:win
+          python3 -m sledge ir  targets/arm64/bin/license_arm64 --start win --summary
+      - name: demo (taint & bounded ITE symbolic memory)
+        run: |
+          python3 -m sledge taint targets/bin/license --input-hex 79de3f5a000000000000000000000000
+          python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --sym-mem --input-size 72
+      - name: fourth oracle (real gcc PIE binaries vs AddressSanitizer)
+        run: python3 targets/linux/pie/verify_asan_oracle.py
       - name: demo (symbolic address & CSAW 2018 get_it, concolic)
         run: |
           python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --engine concolic --input-size 72
@@ -57,6 +64,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: native ARM64 & core tests
-        run: python3 -m unittest tests.test_arm64 tests.test_tools tests.test_sat_hard tests.test_ir tests.test_dynamic_heap tests.test_hybrid tests.test_bv tests.test_macho -v
+        run: python3 -m unittest tests.test_arm64 tests.test_ir_diff tests.test_taint_symmem tests.test_tools tests.test_sat_hard tests.test_ir tests.test_dynamic_heap tests.test_hybrid tests.test_bv tests.test_macho -v
       - name: native Apple Silicon differential test
         run: python3 -m sledge diff targets/arm64/bin/license_arm64 --trials 30

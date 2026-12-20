@@ -484,28 +484,31 @@ class CPU:
             else:
                 self.flags &= ~CF
             return None
-        if op in ("movsb", "rep_movsb"):
-            count = self.regs[1] if op == "rep_movsb" else 1
+        if op in ("movsb", "rep_movsb", "movs", "rep_movs"):
+            elem = 1 if op.endswith("b") else insn.size
+            count = self.regs[1] if op.startswith("rep_") else 1
             if count:
-                self.heap.check_access(self.regs[6], count, is_write=False)
-                self.heap.check_access(self.regs[7], count, is_write=True)
-                for _ in range(count):
+                total = count * elem
+                self.heap.check_access(self.regs[6], total, is_write=False)
+                self.heap.check_access(self.regs[7], total, is_write=True)
+                for _ in range(total):
                     b = self.mem.rb(self.regs[6])
                     self.mem.wb(self.regs[7], b)
                     self.regs[6] = (self.regs[6] + 1) & MASK64
                     self.regs[7] = (self.regs[7] + 1) & MASK64
-                if op == "rep_movsb":
+                if op.startswith("rep_"):
                     self.regs[1] = 0
             return None
-        if op in ("stosb", "rep_stosb"):
-            count = self.regs[1] if op == "rep_stosb" else 1
-            val = self.regs[0] & 0xFF
+        if op in ("stosb", "rep_stosb", "stos", "rep_stos"):
+            elem = 1 if op.endswith("b") else insn.size
+            count = self.regs[1] if op.startswith("rep_") else 1
+            val = self.regs[0] & self._mask(elem)
             if count:
-                self.heap.check_access(self.regs[7], count, is_write=True)
+                self.heap.check_access(self.regs[7], count * elem, is_write=True)
                 for _ in range(count):
-                    self.mem.wb(self.regs[7], val)
-                    self.regs[7] = (self.regs[7] + 1) & MASK64
-                if op == "rep_stosb":
+                    self.mem.write_int(self.regs[7], elem, val)
+                    self.regs[7] = (self.regs[7] + elem) & MASK64
+                if op.startswith("rep_"):
                     self.regs[1] = 0
             return None
         if op == "lea":

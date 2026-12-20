@@ -8,13 +8,14 @@ from .sym import SymbolicExecutor
 from .hybrid import CoverageFuzzer, HybridEngine
 from .minimize import minimize_input
 from .report import generate_html_report
+from .taint import trace_taint
 from .models import ShadowHeap, MemorySafetyBug
 from .solver import SolverBackend, BuiltinCDCLBackend, make_backend
 
 __all__ = [
     "MachO", "ELF", "load", "CPU", "SymbolicExecutor",
     "CoverageFuzzer", "HybridEngine", "minimize_input", "generate_html_report",
-    "ShadowHeap", "MemorySafetyBug", "SolverBackend", "BuiltinCDCLBackend",
-    "make_backend",
+    "trace_taint", "ShadowHeap", "MemorySafetyBug", "SolverBackend",
+    "BuiltinCDCLBackend", "make_backend",
 ]
 __version__ = "2.0.0"

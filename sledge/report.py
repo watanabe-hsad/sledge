@@ -13,7 +13,7 @@ from __future__ import annotations
 import html
 import os
 
-from . import arm64, ir, lift_x86, x86
+from . import arm64, ir, lift_arm64, lift_x86, x86
 from .cpu import CPU
 from .minimize import minimize_input
 
@@ -213,25 +213,25 @@ def generate_html_report(image, result: dict, goal: str, extra_addr: int | None 
         )
     heatmap_html = "".join(byte_cells) if byte_cells else '<div class="empty">Empty input</div>'
 
-    # Micro-IR preview (for x86_64) or entry disassembly (for arm64)
+    # Micro-IR preview (both x86_64 and arm64!)
     ir_text = ""
-    if arch == "x86_64":
-        try:
-            target_start = goal_pc if (goal_pc and image.is_executable(goal_pc)) else image.entry
+    try:
+        target_start = goal_pc if (goal_pc and image.is_executable(goal_pc)) else image.entry
+        if arch == "arm64":
+            insns, stmts = lift_arm64.lift_block(cpu.mem, target_start, max_insns=24)
+        else:
             insns, stmts = lift_x86.lift_block(cpu.mem, target_start, max_insns=24)
-            s = ir.summarize_block(stmts)
-            lines = [f"; block {target_start:#x} ({len(insns)} insns -> {len(stmts)} IR stmts)"]
-            lines.extend(f";   {ins!r}" for ins in insns)
-            lines.append(ir.pretty(stmts))
-            lines.append(f"; summary: terminator={s['terminator']} delta_rsp={s['delta_rsp']}")
-            for rname, expr in s["writes"].items():
-                lines.append(f";   {rname} <- {expr}")
-            ir_text = "\n".join(lines)
-        except Exception as exc:
-            ir_text = f"; IR lifting unavailable for target block: {exc}"
-    else:
-        sec = image.text_section()
-        ir_text = "\n".join(arm64.disasm(cpu.mem, image.entry, min(sec.addr + sec.size, image.entry + 80)))
+        s = ir.summarize_block(stmts, arch=arch)
+        lines = [f"; block {target_start:#x} ({arch}: {len(insns)} insns -> {len(stmts)} IR stmts)"]
+        lines.extend(f";   {ins!r}" for ins in insns)
+        lines.append(ir.pretty(stmts))
+        sp_lbl = "delta_sp" if arch == "arm64" else "delta_rsp"
+        lines.append(f"; summary: terminator={s['terminator']} {sp_lbl}={s['delta_rsp']}")
+        for rname, expr in s["writes"].items():
+            lines.append(f";   {rname} <- {expr}")
+        ir_text = "\n".join(lines)
+    except Exception as exc:
+        ir_text = f"; IR lifting unavailable for target block: {exc}"
 
     # Shadow Heap table
     heap_rows = []
@@ -371,7 +371,7 @@ th {{ color: var(--muted); font-size: 11px; text-transform: uppercase; }}
   </div>
 
   <div class="section">
-    <h2>{"Micro-IR Lift & Algebraic Summary" if arch == "x86_64" else "ARM64 Entry Disassembly"}</h2>
+    <h2>Micro-IR Lift &amp; Algebraic Summary ({arch})</h2>
     <pre>{html.escape(ir_text)}</pre>
   </div>
 

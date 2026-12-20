@@ -12,6 +12,16 @@ from dataclasses import dataclass
 from . import bv
 from .x86 import REG64
 
+ARM64_REGS = [f"x{i}" for i in range(31)] + ["sp"]
+
+
+def reg_label(idx: int, bank: str = "gpr", arch: str = "x86_64") -> str:
+    if bank == "xmm":
+        return f"xmm{idx}"
+    if arch == "arm64":
+        return ARM64_REGS[idx]
+    return REG64[idx]
+
 
 # ---------------------------------------------------------------- expressions
 class Expr:
@@ -32,10 +42,10 @@ class GetReg(Expr):
     idx: int
     w: int = 64
     bank: str = "gpr"       # "gpr" (64-bit) or "xmm" (128-bit)
+    arch: str = "x86_64"
 
     def __str__(self):
-        name = REG64[self.idx] if self.bank == "gpr" else f"xmm{self.idx}"
-        return f"{name}:{self.w}"
+        return f"{reg_label(self.idx, self.bank, self.arch)}:{self.w}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,10 +158,10 @@ class PutReg(Stmt):
     idx: int
     val: Expr
     bank: str = "gpr"
+    arch: str = "x86_64"
 
     def __str__(self):
-        name = REG64[self.idx] if self.bank == "gpr" else f"xmm{self.idx}"
-        return f"{name} = {self.val}"
+        return f"{reg_label(self.idx, self.bank, self.arch)} = {self.val}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,17 +311,20 @@ def _eval_bv(expr: Expr, regs: list[bv.BV], xmm: list[bv.BV],
     raise TypeError(expr)
 
 
-def summarize_block(stmts: list[Stmt]) -> dict:
+def summarize_block(stmts: list[Stmt], arch: str = "x86_64") -> dict:
     """Compute an algebraic transfer summary of a lifted IR basic block.
 
-    Evaluates the block starting from symbolic initial registers ``r0..r15``
-    and returns register updates, constant stack delta, memory writes, and
-    the block terminator kind.
+    Works uniformly for both ``x86_64`` (16 GPRs, RSP=4) and ``arm64``
+    (31 GPRs + SP=31). Returns register updates, constant stack delta,
+    memory writes, and the block terminator kind.
     """
-    init_regs = [bv.var(name, 64) for name in REG64]
+    names = ARM64_REGS if arch == "arm64" else REG64
+    sp_idx = 31 if arch == "arm64" else 4
+    flag_names = ("n", "z", "c", "v") if arch == "arm64" else ("cf", "pf", "af", "zf", "sf", "of")
+    init_regs = [bv.var(name, 64) for name in names]
     regs = list(init_regs)
     xmm = [bv.var(f"xmm{i}", 128) for i in range(16)]
-    flags = {k: bv.var(f"f_{k}", 1) for k in ("cf", "pf", "af", "zf", "sf", "of")}
+    flags = {k: bv.var(f"f_{k}", 1) for k in flag_names}
     mem: dict[bv.BV, bv.BV] = {}
     mem_writes: list[tuple[bv.BV, bv.BV]] = []
     terminator = "fallthrough"
@@ -333,7 +346,8 @@ def summarize_block(stmts: list[Stmt]) -> dict:
             mem[addr] = val
             mem_writes.append((addr, val))
         elif isinstance(s, Ret):
-            regs[4] = bv.b_add(regs[4], bv.const(8 + s.pop_bytes, 64))
+            if arch == "x86_64":
+                regs[sp_idx] = bv.b_add(regs[sp_idx], bv.const(8 + s.pop_bytes, 64))
             terminator = "ret"
             break
         elif isinstance(s, Call):
@@ -352,19 +366,136 @@ def summarize_block(stmts: list[Stmt]) -> dict:
             break
 
     writes = {}
-    for i, name in enumerate(REG64):
+    for i, name in enumerate(names):
         if regs[i] is not init_regs[i]:
             writes[name] = regs[i]
 
     delta_rsp = None
-    diff_rsp = bv.b_sub(regs[4], init_regs[4])
-    if bv.is_const(diff_rsp):
-        raw = bv.cval(diff_rsp)
+    diff_sp = bv.b_sub(regs[sp_idx], init_regs[sp_idx])
+    if bv.is_const(diff_sp):
+        raw = bv.cval(diff_sp)
         delta_rsp = raw - (1 << 64) if raw >= (1 << 63) else raw
 
     return {
+        "arch": arch,
         "writes": writes,
         "delta_rsp": delta_rsp,
         "mem_writes": mem_writes,
         "terminator": terminator,
     }
+
+
+# ---------------------------------------------- concrete IR step evaluator
+def _eval_concrete(expr: Expr, regs: list[int], xmm: list[int],
+                   flags: dict[str, int], mem, tls_base: int = 0) -> int:
+    if isinstance(expr, Const):
+        return expr.val & ((1 << expr.w) - 1)
+    if isinstance(expr, GetReg):
+        raw = regs[expr.idx] if expr.bank == "gpr" else xmm[expr.idx]
+        return raw & ((1 << expr.w) - 1)
+    if isinstance(expr, GetFlag):
+        return flags[expr.name] & 1
+    if isinstance(expr, Load):
+        addr = _eval_concrete(expr.addr, regs, xmm, flags, mem, tls_base)
+        if expr.seg in (0x64, 0x65):
+            addr = (addr + tls_base) & 0xFFFFFFFFFFFFFFFF
+        return mem.read_int(addr, expr.w // 8)
+    if isinstance(expr, UnOp):
+        a = _eval_concrete(expr.a, regs, xmm, flags, mem, tls_base)
+        mask = (1 << expr.w) - 1
+        if expr.op == "not":
+            return (~a) & mask
+        if expr.op == "neg":
+            return (-a) & mask
+        raise ValueError(expr.op)
+    if isinstance(expr, BinOp):
+        a = _eval_concrete(expr.a, regs, xmm, flags, mem, tls_base)
+        b = _eval_concrete(expr.b, regs, xmm, flags, mem, tls_base)
+        mask = (1 << expr.w) - 1
+        op = expr.op
+        if op == "add": return (a + b) & mask
+        if op == "sub": return (a - b) & mask
+        if op == "mul": return (a * b) & mask
+        if op == "udiv": return (a // b) & mask if b else mask
+        if op == "urem": return (a % b) & mask if b else a
+        if op == "and": return (a & b) & mask
+        if op == "or": return (a | b) & mask
+        if op == "xor": return (a ^ b) & mask
+        if op == "shl": return (a << b) & mask if b < expr.w else 0
+        if op == "lshr": return (a >> b) & mask if b < expr.w else 0
+        if op == "ashr":
+            s = a - (1 << expr.w) if a & (1 << (expr.w - 1)) else a
+            return (s >> min(b, expr.w - 1)) & mask
+        if op == "eq": return 1 if a == b else 0
+        if op == "ult": return 1 if a < b else 0
+        if op == "slt":
+            w_in = expr.a.w
+            sa = a - (1 << w_in) if a & (1 << (w_in - 1)) else a
+            sb = b - (1 << w_in) if b & (1 << (w_in - 1)) else b
+            return 1 if sa < sb else 0
+        raise ValueError(op)
+    if isinstance(expr, Extract):
+        a = _eval_concrete(expr.a, regs, xmm, flags, mem, tls_base)
+        return (a >> expr.lo) & ((1 << expr.w) - 1)
+    if isinstance(expr, Concat):
+        hi = _eval_concrete(expr.hi, regs, xmm, flags, mem, tls_base)
+        lo = _eval_concrete(expr.lo, regs, xmm, flags, mem, tls_base)
+        return (hi << expr.lo.w) | lo
+    if isinstance(expr, ZExt):
+        return _eval_concrete(expr.a, regs, xmm, flags, mem, tls_base)
+    if isinstance(expr, SExt):
+        a = _eval_concrete(expr.a, regs, xmm, flags, mem, tls_base)
+        in_w = expr.a.w
+        if a & (1 << (in_w - 1)):
+            a -= 1 << in_w
+        return a & ((1 << expr.w) - 1)
+    if isinstance(expr, ITE):
+        c = _eval_concrete(expr.cond, regs, xmm, flags, mem, tls_base)
+        return _eval_concrete(expr.t if c else expr.e, regs, xmm, flags, mem, tls_base)
+    raise TypeError(expr)
+
+
+def exec_ir_concrete(stmts: list[Stmt], regs: list[int], xmm: list[int],
+                     flags: dict[str, int], mem, tls_base: int = 0) -> dict:
+    """Execute lifted Micro-IR statements concretely against a machine state.
+
+    Used as the differential verification oracle proving bit-exact equivalence
+    between lifted Micro-IR (x86-64 & ARM64) and concrete CPU execution.
+    """
+    next_pc = None
+    event = "fallthrough"
+    # Evaluate RHS/addresses before parallel-style updates within one instruction
+    for s in stmts:
+        if isinstance(s, Nop):
+            continue
+        if isinstance(s, PutReg):
+            val = _eval_concrete(s.val, regs, xmm, flags, mem, tls_base)
+            if s.bank == "gpr":
+                regs[s.idx] = val & 0xFFFFFFFFFFFFFFFF
+            else:
+                xmm[s.idx] = val & ((1 << 128) - 1)
+        elif isinstance(s, SetFlag):
+            flags[s.name] = _eval_concrete(s.val, regs, xmm, flags, mem, tls_base) & 1
+        elif isinstance(s, Store):
+            addr = _eval_concrete(s.addr, regs, xmm, flags, mem, tls_base)
+            if s.seg in (0x64, 0x65):
+                addr = (addr + tls_base) & 0xFFFFFFFFFFFFFFFF
+            val = _eval_concrete(s.val, regs, xmm, flags, mem, tls_base)
+            mem.write_int(addr, s.val.w // 8, val)
+        elif isinstance(s, Branch):
+            cond = _eval_concrete(s.cond, regs, xmm, flags, mem, tls_base)
+            next_pc = s.taken if cond else s.fall
+            event = "branch"
+        elif isinstance(s, Jump):
+            next_pc = _eval_concrete(s.target, regs, xmm, flags, mem, tls_base)
+            event = "jump"
+        elif isinstance(s, Call):
+            next_pc = _eval_concrete(s.target, regs, xmm, flags, mem, tls_base)
+            event = "call"
+        elif isinstance(s, Ret):
+            event = "ret"
+        elif isinstance(s, Syscall):
+            event = "syscall"
+        elif isinstance(s, Trap):
+            event = f"trap:{s.kind}"
+    return {"event": event, "next_pc": next_pc}

@@ -78,7 +78,8 @@ class SymbolicExecutor:
     def __init__(self, image, max_states: int = 200_000,
                  max_steps: int = 200_000, time_limit: float | None = None,
                  trace: bool = False, prune: bool = True, concolic: bool = False,
-                 input_size: int = 64, backend: str = "cdcl"):
+                 input_size: int = 64, backend: str = "cdcl",
+                 symbolic_memory: bool = False, max_sym_addrs: int = 64):
         self.image = image
         self.max_states = max_states
         self.max_steps = max_steps
@@ -86,6 +87,8 @@ class SymbolicExecutor:
         self.trace = trace
         self.prune = prune
         self.concolic = concolic
+        self.symbolic_memory = symbolic_memory
+        self.max_sym_addrs = max_sym_addrs
         self.model = None
         self.branches: list[tuple[tuple, object]] = []
         self.branch_pcs: list[int] = []
@@ -188,7 +191,7 @@ class SymbolicExecutor:
             keep = bv.b_and(st.regs[reg.idx], bv.const(~0xFF & MASK64, 64))
             st.regs[reg.idx] = bv.b_or(keep, bv.b_zext(value, 64))
 
-    def ea(self, st: State, mem: x86.Mem, insn) -> int:
+    def _ea_expr(self, st: State, mem: x86.Mem, insn) -> bv.BV:
         total = _c(mem.disp)
         if mem.seg in (0x64, 0x65):
             total = bv.b_add(total, _c(TLS_BASE))
@@ -198,7 +201,33 @@ class SymbolicExecutor:
             total = bv.b_add(total, st.regs[mem.base])
         if mem.index is not None:
             total = bv.b_add(total, bv.b_mul(st.regs[mem.index], _c(mem.scale)))
-        return self._addr(total, st)
+        return total
+
+    def ea(self, st: State, mem: x86.Mem, insn) -> int:
+        return self._addr(self._ea_expr(st, mem, insn), st)
+
+    def _read_sym_mem(self, st: State, addr_node: bv.BV, size: int) -> bv.BV:
+        """Bounded ITE symbolic memory read: enumerate feasible addresses under
+        ``st.path`` up to ``max_sym_addrs`` and multiplex their byte values."""
+        addrs: list[int] = []
+        extra: list = []
+        self.backend.materialize(addr_node)
+        while len(addrs) <= self.max_sym_addrs:
+            self.stats["feasibility_queries"] += 1
+            if not self.backend.check(st.path + tuple(extra)):
+                break
+            env = self.backend.model()
+            val = bv.evaluate(addr_node, env) & MASK64
+            if val in addrs:
+                break
+            addrs.append(val)
+            extra.append(self.backend.negate(self.backend.encode(bv.b_eq(addr_node, _c(val)))))
+        if not addrs or len(addrs) > self.max_sym_addrs:
+            raise Unsupported(f"symbolic address range exceeds {self.max_sym_addrs}")
+        res = self._read_mem(st, addrs[-1], size)
+        for a in reversed(addrs[:-1]):
+            res = bv.b_ite(bv.b_eq(addr_node, _c(a)), self._read_mem(st, a, size), res)
+        return res
 
     def read_op(self, st: State, op, insn) -> bv.BV:
         if isinstance(op, x86.Reg):
@@ -208,7 +237,10 @@ class SymbolicExecutor:
         if isinstance(op, x86.Imm):
             return _c(op.value, op.size)
         if isinstance(op, x86.Mem):
-            return self._read_mem(st, self.ea(st, op, insn), op.size)
+            expr = self._ea_expr(st, op, insn)
+            if expr.op != "const" and self.model is None and self.symbolic_memory:
+                return self._read_sym_mem(st, expr, op.size)
+            return self._read_mem(st, self._addr(expr, st), op.size)
         raise TypeError(op)
 
     def write_op(self, st: State, op, insn, value: bv.BV) -> None:
@@ -661,35 +693,39 @@ class SymbolicExecutor:
             st.flags["cf"] = bit
             st.rip = nxt
             return None
-        if op in ("movsb", "rep_movsb"):
-            count = self._addr(st.regs[1], st) if op == "rep_movsb" else 1
-            if count > 0x4000:
-                raise Unsupported(f"oversized rep movsb ({count})")
+        if op in ("movsb", "rep_movsb", "movs", "rep_movs"):
+            elem = 1 if op.endswith("b") else insn.size
+            count = self._addr(st.regs[1], st) if op.startswith("rep_") else 1
+            total = count * elem
+            if total > 0x4000:
+                raise Unsupported(f"oversized rep movs ({total})")
             src = self._addr(st.regs[6], st)
             dst = self._addr(st.regs[7], st)
-            if count:
-                st.heap.check_access(src, count, is_write=False)
-                st.heap.check_access(dst, count, is_write=True)
-                for i in range(count):
+            if total:
+                st.heap.check_access(src, total, is_write=False)
+                st.heap.check_access(dst, total, is_write=True)
+                for i in range(total):
                     st.mem[dst + i] = self._read_mem(st, src + i, 1)
-                st.regs[6] = _c(src + count)
-                st.regs[7] = _c(dst + count)
-                if op == "rep_movsb":
+                st.regs[6] = _c(src + total)
+                st.regs[7] = _c(dst + total)
+                if op.startswith("rep_"):
                     st.regs[1] = _c(0)
             st.rip = nxt
             return None
-        if op in ("stosb", "rep_stosb"):
-            count = self._addr(st.regs[1], st) if op == "rep_stosb" else 1
-            if count > 0x4000:
-                raise Unsupported(f"oversized rep stosb ({count})")
+        if op in ("stosb", "rep_stosb", "stos", "rep_stos"):
+            elem = 1 if op.endswith("b") else insn.size
+            count = self._addr(st.regs[1], st) if op.startswith("rep_") else 1
+            total = count * elem
+            if total > 0x4000:
+                raise Unsupported(f"oversized rep stos ({total})")
             dst = self._addr(st.regs[7], st)
-            val = bv.b_extract(st.regs[0], 7, 0)
+            val = bv.b_extract(st.regs[0], elem * 8 - 1, 0)
             if count:
-                st.heap.check_access(dst, count, is_write=True)
+                st.heap.check_access(dst, total, is_write=True)
                 for i in range(count):
-                    st.mem[dst + i] = val
-                st.regs[7] = _c(dst + count)
-                if op == "rep_stosb":
+                    self._write_mem(st, dst + i * elem, elem, val)
+                st.regs[7] = _c(dst + total)
+                if op.startswith("rep_"):
                     st.regs[1] = _c(0)
             st.rip = nxt
             return None

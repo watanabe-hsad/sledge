@@ -160,6 +160,10 @@ class ELF:
             if sec["type"] == SHT_RELA and dynsyms:
                 self._parse_rela(sec, dynsyms, base)
 
+        if self.is_dynamic:
+            # Always allocate a synthetic return stub for main() via __libc_start_main
+            self._alloc_stub("_sledge_exit")
+
         if not self.segments:
             raise ELFError("no PT_LOAD segments")
 

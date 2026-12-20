@@ -411,11 +411,15 @@ def decode(mem, addr: int) -> Insn:
     if opcode == 0x99:
         return finish("cqo" if W else "cdq", isize=8 if W else 4)
 
-    # ---------------------------------------------------------------- a4/aa (string ops)
+    # ---------------------------------------------------------------- a4/a5/aa/ab (string ops)
     if opcode == 0xA4:
         return finish("rep_movsb" if rep == 0xF3 else "movsb", isize=1)
+    if opcode == 0xA5:
+        return finish("rep_movs" if rep == 0xF3 else "movs", isize=size)
     if opcode == 0xAA:
         return finish("rep_stosb" if rep == 0xF3 else "stosb", isize=1)
+    if opcode == 0xAB:
+        return finish("rep_stos" if rep == 0xF3 else "stos", isize=size)
 
     # ---------------------------------------------------------------- a8/a9
     if opcode in (0xA8, 0xA9):

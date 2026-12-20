@@ -173,6 +173,8 @@ def b_add(a: BV, b: BV) -> BV:
         a, b = b, a
     if is_const(b) and a.op == "add" and is_const(a.args[1]):
         return b_add(a.args[0], const(cval(a.args[1]) + cval(b), a.w))
+    if is_const(b) and a.op == "sub" and is_const(a.args[1]):
+        return b_sub(a.args[0], const(cval(a.args[1]) - cval(b), a.w))
     return _fold("add", (a, b), a.w, (a, b))
 
 
