@@ -218,7 +218,7 @@ Exposed tools (10): `sledge_info`, `sledge_disasm`, `sledge_ir`, `sledge_decompi
 | 1. `objdump` / `llvm-objdump` | Every instruction boundary across x86-64 & ARM64 targets | 100% exact match |
 | 2. Real Hardware CPU | Apple Silicon ARM64 (`sledge diff`), Rosetta x86-64, native Linux x86-64 | 100% exact match |
 | 3. Concrete Replay | Every finding from `sym`, `concolic`, `hybrid`, `rop`, `minimize` | Mandatory `verified=yes` |
-| 4. Real GCC PIE + AddressSanitizer | Uninstrumented `gcc -fPIE -pie` binaries (`targets/linux/pie/`) vs `-fsanitize=address` in CI | `ShadowHeap` matches real ASan (`heap-buffer-overflow`, `heap-use-after-free`, `double-free`) |
+| 4. Real GCC PIE + ASan / Canary / glibc | 6 uninstrumented `gcc -fPIE -pie` binaries (`targets/linux/pie/`) in CI | Matches real ASan (`heap-buffer-overflow`, `heap-use-after-free`, `double-free`, CWE-190 wrap), real `-fstack-protector-strong` `SIGABRT`, and real glibc `strcmp` vault |
 | 5. Micro-IR vs CPU Differential | `ir.exec_ir_concrete()` vs `CPU` & `Arm64CPU` (`tests/test_ir_diff.py`) | Bit-exact GPRs, flags & PC across x86-64 & ARM64 |
 
 ---
@@ -239,7 +239,12 @@ Exposed tools (10): `sledge_info`, `sledge_disasm`, `sledge_ir`, `sledge_decompi
 | `mul_overflow` | x86-64 ELF | Bounds on `n`, copy `4*n` | `sym` | `hijack:win` | 118 states / 45 ms | **yes** (`FLAG{mul_overflow}`) |
 | `heap_overflow` | x86-64 ELF | Adjacent-object overwrite | `sym` | `hijack:win` | 1 state / 1 ms | **yes** (`FLAG{heap_overflow}`) |
 | `rop_only` | x86-64 ELF | Stack overflow (no `win`) | `rop` | `rop` | offset 72 / 4 ms | **yes** (`execve`) |
-| Dynamic PIE suite | x86-64 PIE ELF | Heap OOB / UAF / Double-Free / Canary | `sym` / `hybrid` | `bug` | < 50 ms (`test_dynamic_heap.py`) | **yes** |
+| `arx_cipher` | **x86-64 & ARM64** | 4-round ARX block cipher | `sym` | `reach:win` | 3 states, 166 conflicts / 57–62 ms | **yes** (`SLEDGE30` → `FLAG{arx_4rounds_broken}`) |
+| `switch_vm` | **x86-64 & ARM64** | 7-opcode Bytecode VM crackme | `sym` | `reach:win` | 31 states / 26 ms | **yes** (`OK30` → `FLAG{vm_bytecode_owned}`) |
+| `bomb_recursion` | **x86-64 & ARM64** | CMU Bomb Phase 4 recursion | `bfs` | `reach:win` | 49 states / 30–32 ms | **yes** (`FLAG{bomb_phase4_defused}`) |
+| `maze_ctf` | **x86-64 & ARM64** | 2D ASCII Maze pathfinding | `bfs` | `reach:win` | 889 states / 1.36–1.45 s | **yes** (`DDSSDDSS` → `FLAG{maze_escaped}`) |
+| `bomb_cipher` | **x86-64 & ARM64** | CMU Bomb Phase 5 LUT cipher | `sym-mem` | `reach:win` | 127 states / 2.85–4.06 s | **yes** (`FLAG{bomb_phase5_defused}`) |
+| Real GCC PIE suite (6) | x86-64 PIE ELF | OOB / UAF / Double-Free / CWE-190 / Canary / `strcmp` | `sym` / `hybrid` | `bug` / `reach` | CI verified vs ASan & native glibc | **yes** (`verify_asan_oracle.py`) |
 
 ---
 

@@ -45,6 +45,26 @@ CASES = [
      "adjacent-object overflow"),
     ("rop_only", "targets/linux/bin/rop_only", "rop", "rop", 512,
      "ROP to execve (no win)"),
+    ("arx_cipher (x86-64)", "challenges/ctf_corpus/bin/x86_64/arx_cipher", "reach:win", "fork", 8,
+     "4-round ARX block cipher"),
+    ("arx_cipher (ARM64)", "challenges/ctf_corpus/bin/arm64/arx_cipher", "reach:win", "fork", 8,
+     "ARM64 4-round ARX cipher"),
+    ("switch_vm (x86-64)", "challenges/ctf_corpus/bin/x86_64/switch_vm", "reach:win", "fork", 8,
+     "bytecode VM crackme"),
+    ("switch_vm (ARM64)", "challenges/ctf_corpus/bin/arm64/switch_vm", "reach:win", "fork", 8,
+     "ARM64 bytecode VM crackme"),
+    ("bomb_recursion (x86-64)", "challenges/ctf_corpus/bin/x86_64/bomb_recursion", "reach:win", "bfs", 8,
+     "CMU Bomb Phase 4 recursion"),
+    ("bomb_recursion (ARM64)", "challenges/ctf_corpus/bin/arm64/bomb_recursion", "reach:win", "bfs", 8,
+     "ARM64 Bomb Phase 4 recursion"),
+    ("maze_ctf (x86-64)", "challenges/ctf_corpus/bin/x86_64/maze_ctf", "reach:win", "bfs", 12,
+     "2D ASCII maze pathfinding"),
+    ("maze_ctf (ARM64)", "challenges/ctf_corpus/bin/arm64/maze_ctf", "reach:win", "bfs", 12,
+     "ARM64 2D ASCII maze"),
+    ("bomb_cipher (x86-64)", "challenges/ctf_corpus/bin/x86_64/bomb_cipher", "reach:win", "sym-mem", 8,
+     "CMU Bomb Phase 5 LUT (ITE)"),
+    ("bomb_cipher (ARM64)", "challenges/ctf_corpus/bin/arm64/bomb_cipher", "reach:win", "sym-mem", 8,
+     "ARM64 Bomb Phase 5 LUT (ITE)"),
 ]
 
 
@@ -69,7 +89,9 @@ def run_case(name, rel, goal, engine, size, kind):
         note = ("verified" if verified else res.get("reason", "no path"))
     else:
         gkind, addr = parse_goal(image, goal)
-        ex = SymbolicExecutor(image, input_size=size)
+        strat = "bfs" if engine == "bfs" else "dfs"
+        smem = (engine == "sym-mem")
+        ex = SymbolicExecutor(image, input_size=size, strategy=strat, symbolic_memory=smem)
         if engine == "concolic":
             res = ex.explore_concolic(gkind, addr, input_size=size)
         else:

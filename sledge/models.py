@@ -249,6 +249,11 @@ def dispatch_concrete(cpu, name: str) -> str | None:
         a = _read_cstr_concrete(cpu, rdi)
         b = _read_cstr_concrete(cpu, rsi)
         cpu.regs[0] = 0 if a == b else (1 if a > b else ((-1) & MASK64))
+    elif name == "strncmp":
+        n = rdx & MASK64
+        a = _read_cstr_concrete(cpu, rdi, limit=n)
+        b = _read_cstr_concrete(cpu, rsi, limit=n)
+        cpu.regs[0] = 0 if a == b else (1 if a > b else ((-1) & MASK64))
     elif name == "memcmp":
         n = rdx & MASK64
         if n:
@@ -394,9 +399,20 @@ def dispatch_symbolic(ex, st, name: str, goal: str, extra_addr):
     elif name == "strcmp":
         a_ptr = ex._addr(rdi, st)
         b_ptr = ex._addr(rsi, st)
-        # Model equality over the concrete length of the shorter constant string
         diff = bv.const(0, 1)
         for i in range(256):
+            ba = _sym_read_byte(ex, st, a_ptr + i)
+            bb = _sym_read_byte(ex, st, b_ptr + i)
+            diff = bv.b_or(diff, bv.b_ne(ba, bb))
+            if (bv.is_const(ba) and bv.cval(ba) == 0) or (bv.is_const(bb) and bv.cval(bb) == 0):
+                break
+        st.regs[0] = bv.b_zext(diff, 64)
+    elif name == "strncmp":
+        a_ptr = ex._addr(rdi, st)
+        b_ptr = ex._addr(rsi, st)
+        n = ex._addr(rdx, st)
+        diff = bv.const(0, 1)
+        for i in range(min(n, 256)):
             ba = _sym_read_byte(ex, st, a_ptr + i)
             bb = _sym_read_byte(ex, st, b_ptr + i)
             diff = bv.b_or(diff, bv.b_ne(ba, bb))

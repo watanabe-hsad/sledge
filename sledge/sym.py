@@ -17,7 +17,7 @@ Goals
 from __future__ import annotations
 
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 
 from . import bv
 from .cpu import Memory, CPU, MASK64, TLS_BASE
@@ -79,7 +79,8 @@ class SymbolicExecutor:
                  max_steps: int = 200_000, time_limit: float | None = None,
                  trace: bool = False, prune: bool = True, concolic: bool = False,
                  input_size: int = 64, backend: str = "cdcl",
-                 symbolic_memory: bool = False, max_sym_addrs: int = 64):
+                 symbolic_memory: bool = False, max_sym_addrs: int = 64,
+                 strategy: str = "dfs"):
         self.image = image
         self.max_states = max_states
         self.max_steps = max_steps
@@ -89,6 +90,7 @@ class SymbolicExecutor:
         self.concolic = concolic
         self.symbolic_memory = symbolic_memory
         self.max_sym_addrs = max_sym_addrs
+        self.strategy = strategy
         self.model = None
         self.branches: list[tuple[tuple, object]] = []
         self.branch_pcs: list[int] = []
@@ -400,9 +402,27 @@ class SymbolicExecutor:
     def explore(self, goal: str = "hijack", extra_addr: int | None = None):
         t0 = time.perf_counter()
         init = self._initial_state()
-        work = [init]
+        work = deque([init])
+        seen_pcs: set[int] = set()
         while work:
-            st = work.pop()
+            if self.strategy == "bfs":
+                st = work.popleft()
+            elif self.strategy == "cov":
+                # Prefer states positioned at an uncovered PC (breadth-biased)
+                pick_idx = 0
+                for idx, cand in enumerate(work):
+                    if cand.rip not in seen_pcs:
+                        pick_idx = idx
+                        break
+                if pick_idx == 0:
+                    st = work.popleft()
+                else:
+                    work.rotate(-pick_idx)
+                    st = work.popleft()
+                    work.rotate(pick_idx)
+            else:
+                st = work.pop()
+            seen_pcs.add(st.rip)
             self.stats["states"] += 1
             if self.stats["states"] > self.max_states:
                 return {"found": False, "reason": "state limit", "stats": self._stats(t0)}
@@ -788,7 +808,19 @@ class SymbolicExecutor:
             size = insn.dst.size if insn.dst is not None else insn.size
             w = size * 8
             if insn.src is None:
-                raise Unsupported("one-operand imul")
+                a = self.read_reg(st, x86.Reg(0, size))
+                b = self.read_op(st, insn.dst, insn)
+                full = bv.b_mul(bv.b_sext(a, 2 * w), bv.b_sext(b, 2 * w))
+                lo = bv.b_extract(full, w - 1, 0)
+                hi = bv.b_extract(full, 2 * w - 1, w)
+                self.write_reg(st, x86.Reg(0, size), lo)
+                self.write_reg(st, x86.Reg(2, size), hi)
+                overflow = bv.b_ne(bv.b_sext(lo, 2 * w), full)
+                flags = self._set_szp(lo)
+                flags.update({"cf": overflow, "of": overflow, "af": _b(False)})
+                st.flags = flags
+                st.rip = nxt
+                return None
             a = self.read_op(st, insn.src, insn)
             if insn.src2 is not None:
                 b = _c(insn.src2.value, size)
@@ -821,15 +853,31 @@ class SymbolicExecutor:
             st.flags["of"] = ovf
             st.rip = nxt
             return None
-        if op == "div":
+        if op in ("div", "idiv"):
             size = insn.dst.size
             w = size * 8
             hi = self.read_reg(st, x86.Reg(2, size))
             lo = self.read_reg(st, x86.Reg(0, size))
             dividend = bv.b_concat(hi, lo)
-            divisor = bv.b_zext(self.read_op(st, insn.dst, insn), 2 * w)
-            q = bv.b_extract(bv.b_udiv(dividend, divisor), w - 1, 0)
-            r = bv.b_extract(bv.b_urem(dividend, divisor), w - 1, 0)
+            divisor_raw = self.read_op(st, insn.dst, insn)
+            if op == "div":
+                divisor = bv.b_zext(divisor_raw, 2 * w)
+                q = bv.b_extract(bv.b_udiv(dividend, divisor), w - 1, 0)
+                r = bv.b_extract(bv.b_urem(dividend, divisor), w - 1, 0)
+            else:
+                # Signed division (truncate toward zero) via abs + sign restoration
+                div_s = bv.b_sext(divisor_raw, 2 * w)
+                neg_a = self._msb(dividend)
+                neg_b = self._msb(div_s)
+                abs_a = bv.b_ite(neg_a, bv.b_sub(bv.const(0, 2 * w), dividend), dividend)
+                abs_b = bv.b_ite(neg_b, bv.b_sub(bv.const(0, 2 * w), div_s), div_s)
+                uq = bv.b_udiv(abs_a, abs_b)
+                ur = bv.b_urem(abs_a, abs_b)
+                neg_q = bv.b_xor(neg_a, neg_b)
+                sq = bv.b_ite(neg_q, bv.b_sub(bv.const(0, 2 * w), uq), uq)
+                sr = bv.b_ite(neg_a, bv.b_sub(bv.const(0, 2 * w), ur), ur)
+                q = bv.b_extract(sq, w - 1, 0)
+                r = bv.b_extract(sr, w - 1, 0)
             self.write_reg(st, x86.Reg(0, size), q)
             self.write_reg(st, x86.Reg(2, size), r)
             st.rip = nxt
@@ -839,14 +887,34 @@ class SymbolicExecutor:
             w = size * 8
             a = self.read_op(st, insn.dst, insn)
             count = self.read_op(st, insn.src, insn) if insn.src is not None else _c(1, 1)
+            mask_c = 0x3F if size == 8 else 0x1F
             if count.op != "const":
                 if self.model is not None:
                     c_raw = self._addr(bv.b_zext(count, 64), st)
                 else:
-                    raise Unsupported("symbolic shift count")
+                    # Full symbolic barrel shift in bit-vector algebra
+                    cw = bv.b_and(bv.b_zext(count, w) if count.w < w else bv.b_extract(count, w - 1, 0),
+                                  bv.const(mask_c, w))
+                    if op == "shl":
+                        res = bv.b_shl(a, cw)
+                    elif op == "shr":
+                        res = bv.b_lshr(a, cw)
+                    elif op == "sar":
+                        res = bv.b_ashr(a, cw)
+                    elif op == "rol":
+                        rm = bv.b_and(cw, bv.const(w - 1, w))
+                        res = bv.b_or(bv.b_shl(a, rm), bv.b_lshr(a, bv.b_sub(bv.const(w, w), rm)))
+                    else:
+                        rm = bv.b_and(cw, bv.const(w - 1, w))
+                        res = bv.b_or(bv.b_lshr(a, rm), bv.b_shl(a, bv.b_sub(bv.const(w, w), rm)))
+                    st.flags = self._set_szp(res)
+                    st.flags.update({"cf": _b(False), "of": _b(False), "af": _b(False)})
+                    self.write_op(st, insn.dst, insn, res)
+                    st.rip = nxt
+                    return None
             else:
                 c_raw = count.args[0]
-            c = c_raw & (0x3F if size == 8 else 0x1F)
+            c = c_raw & mask_c
             if c == 0:
                 st.rip = nxt
                 return None

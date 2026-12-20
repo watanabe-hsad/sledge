@@ -103,7 +103,8 @@ def cmd_run(args) -> int:
                               max_steps=args.max_steps, time_limit=args.time_limit,
                               trace=args.trace, prune=not args.no_prune,
                               input_size=args.input_size, backend=args.backend,
-                              symbolic_memory=getattr(args, "sym_mem", False))
+                              symbolic_memory=getattr(args, "sym_mem", False),
+                              strategy=getattr(args, "strategy", "dfs"))
         if args.engine == "concolic":
             res = ex.explore_concolic(kind, addr, input_size=args.input_size,
                                       max_paths=args.max_paths)
@@ -504,6 +505,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-prune", action="store_true")
     r.add_argument("--sym-mem", action="store_true",
                    help="enable bounded ITE symbolic memory reads in fork mode")
+    r.add_argument("--strategy", choices=("dfs", "bfs", "cov"), default="dfs",
+                   help="path exploration strategy for fork engine (dfs | bfs | cov)")
     r.set_defaults(func=cmd_run)
 
     d = sub.add_parser("disasm", help="disassemble the text section")

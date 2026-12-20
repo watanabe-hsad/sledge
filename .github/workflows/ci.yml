@@ -46,7 +46,13 @@ jobs:
           python3 -m sledge decompile targets/arm64/bin/license_arm64 --func win
           python3 -m sledge equiv targets/bin/license targets/arm64/bin/license_arm64 --input-size 8
           python3 -m sledge audit targets/bin/stack_smash
-      - name: fourth oracle (real gcc PIE binaries vs AddressSanitizer)
+      - name: demo (classic CTF corpus — 4-round ARX cipher, VM & 2D maze)
+        run: |
+          python3 -m sledge run challenges/ctf_corpus/bin/x86_64/arx_cipher --goal reach:win --input-size 8
+          python3 -m sledge run challenges/ctf_corpus/bin/arm64/switch_vm --goal reach:win --input-size 8
+          python3 -m sledge run challenges/ctf_corpus/bin/arm64/maze_ctf --goal reach:win --strategy bfs --input-size 12
+          python3 -m sledge equiv challenges/ctf_corpus/bin/x86_64/arx_cipher challenges/ctf_corpus/bin/arm64/arx_cipher --input-size 8
+      - name: fourth oracle (6 real gcc PIE binaries vs ASan / Canary / glibc)
         run: python3 targets/linux/pie/verify_asan_oracle.py
       - name: demo (symbolic address & CSAW 2018 get_it, concolic)
         run: |
@@ -70,6 +76,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: native ARM64 & core tests
-        run: python3 -m unittest tests.test_v3 tests.test_arm64 tests.test_ir_diff tests.test_taint_symmem tests.test_tools tests.test_sat_hard tests.test_ir tests.test_dynamic_heap tests.test_hybrid tests.test_bv tests.test_macho -v
+        run: python3 -m unittest tests.test_ctf_corpus tests.test_v3 tests.test_arm64 tests.test_ir_diff tests.test_taint_symmem tests.test_tools tests.test_sat_hard tests.test_ir tests.test_dynamic_heap tests.test_hybrid tests.test_bv tests.test_macho -v
       - name: native Apple Silicon differential test
         run: python3 -m sledge diff targets/arm64/bin/license_arm64 --trials 30

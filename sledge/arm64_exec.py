@@ -9,7 +9,7 @@ HTML reporting work transparently across x86-64 and ARM64 binaries.
 from __future__ import annotations
 
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 
 from . import arm64, bv
 from .cpu import MASK64, Memory, Result
@@ -498,7 +498,8 @@ class Arm64SymbolicExecutor:
                  max_steps: int = 200_000, time_limit: float | None = None,
                  trace: bool = False, prune: bool = True, concolic: bool = False,
                  input_size: int = 64, backend: str = "cdcl",
-                 symbolic_memory: bool = False, max_sym_addrs: int = 64):
+                 symbolic_memory: bool = False, max_sym_addrs: int = 64,
+                 strategy: str = "dfs"):
         self.image = image
         self.max_states = max_states
         self.max_steps = max_steps
@@ -508,6 +509,7 @@ class Arm64SymbolicExecutor:
         self.concolic = concolic
         self.symbolic_memory = symbolic_memory
         self.max_sym_addrs = max_sym_addrs
+        self.strategy = strategy
         self.model = None
         self.branches: list[tuple[tuple, object]] = []
         self.branch_pcs: list[int] = []
@@ -563,6 +565,27 @@ class Arm64SymbolicExecutor:
                 st.path = st.path + (eq_tok,)
             return concrete
         raise ValueError(f"symbolic address {bv.to_str(node)[:60]}")
+
+    def _read_sym_mem(self, st: _ArmState, addr_node: bv.BV, size: int) -> bv.BV:
+        addrs: list[int] = []
+        extra: list = []
+        self.backend.materialize(addr_node)
+        while len(addrs) <= self.max_sym_addrs:
+            self.stats["feasibility_queries"] += 1
+            if not self.backend.check(st.path + tuple(extra)):
+                break
+            env = self.backend.model()
+            val = bv.evaluate(addr_node, env) & MASK64
+            if val in addrs:
+                break
+            addrs.append(val)
+            extra.append(self.backend.negate(self.backend.encode(bv.b_eq(addr_node, _c(val, 64)))))
+        if not addrs or len(addrs) > self.max_sym_addrs:
+            raise ValueError(f"symbolic address range exceeds {self.max_sym_addrs}")
+        res = self._read_mem(st, addrs[-1], size)
+        for a in reversed(addrs[:-1]):
+            res = bv.b_ite(bv.b_eq(addr_node, _c(a, 64)), self._read_mem(st, a, size), res)
+        return res
 
     def _read_mem(self, st: _ArmState, addr: int, size: int) -> bv.BV:
         st.heap.check_access(addr, size, is_write=False)
@@ -730,9 +753,26 @@ class Arm64SymbolicExecutor:
 
     def explore(self, goal: str = "hijack", extra_addr: int | None = None):
         t0 = time.perf_counter()
-        work = [self._initial_state()]
+        work = deque([self._initial_state()])
+        seen_pcs: set[int] = set()
         while work:
-            st = work.pop()
+            if self.strategy == "bfs":
+                st = work.popleft()
+            elif self.strategy == "cov":
+                pick_idx = 0
+                for idx, cand in enumerate(work):
+                    if cand.rip not in seen_pcs:
+                        pick_idx = idx
+                        break
+                if pick_idx == 0:
+                    st = work.popleft()
+                else:
+                    work.rotate(-pick_idx)
+                    st = work.popleft()
+                    work.rotate(pick_idx)
+            else:
+                st = work.pop()
+            seen_pcs.add(st.rip)
             self.stats["states"] += 1
             if self.stats["states"] > self.max_states:
                 return {"found": False, "reason": "state limit", "stats": self._stats(t0)}
@@ -1077,8 +1117,31 @@ class Arm64SymbolicExecutor:
             self._w(st, insn.rd, res, w)
             st.rip = nxt
             return None
-        if op == "udiv":
-            res = bv.b_udiv(self._r(st, insn.rn, w), self._r(st, insn.rm, w))
+        if op in ("udiv", "sdiv"):
+            a = self._r(st, insn.rn, w)
+            b = self._r(st, insn.rm, w)
+            if op == "udiv":
+                res = bv.b_udiv(a, b)
+            else:
+                na, nb = self._msb(a), self._msb(b)
+                aa = bv.b_ite(na, bv.b_sub(_c(0, w), a), a)
+                bb = bv.b_ite(nb, bv.b_sub(_c(0, w), b), b)
+                uq = bv.b_udiv(aa, bb)
+                res = bv.b_ite(bv.b_xor(na, nb), bv.b_sub(_c(0, w), uq), uq)
+            self._w(st, insn.rd, res, w)
+            st.rip = nxt
+            return None
+        if op in ("lslv", "lsrv", "asrv", "rorv"):
+            a = self._r(st, insn.rn, w)
+            sh = bv.b_and(self._r(st, insn.rm, w), _c(w - 1, w))
+            if op == "lslv":
+                res = bv.b_shl(a, sh)
+            elif op == "lsrv":
+                res = bv.b_lshr(a, sh)
+            elif op == "asrv":
+                res = bv.b_ashr(a, sh)
+            else:
+                res = bv.b_or(bv.b_lshr(a, sh), bv.b_shl(a, bv.b_sub(_c(w, w), sh)))
             self._w(st, insn.rd, res, w)
             st.rip = nxt
             return None
@@ -1104,15 +1167,18 @@ class Arm64SymbolicExecutor:
                 addr_node = base_node
             else:
                 addr_node = bv.b_add(base_node, _c(insn.imm, 64))
-            addr = self._addr(addr_node, st)
             if op == "ldr":
-                raw = self._read_mem(st, addr, insn.mem_size)
+                if addr_node.op != "const" and self.model is None and self.symbolic_memory:
+                    raw = self._read_sym_mem(st, addr_node, insn.mem_size)
+                else:
+                    raw = self._read_mem(st, self._addr(addr_node, st), insn.mem_size)
                 if raw.w < w:
                     val = bv.b_sext(raw, w) if insn.signed else bv.b_zext(raw, w)
                 else:
                     val = raw
                 self._w(st, insn.rd, val, w)
             else:
+                addr = self._addr(addr_node, st)
                 val = self._r(st, insn.rd, w)
                 if insn.mem_size * 8 < w:
                     val = bv.b_extract(val, insn.mem_size * 8 - 1, 0)

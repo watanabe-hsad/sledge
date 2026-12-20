@@ -218,7 +218,7 @@ flowchart LR
 | 1. `objdump` / `llvm-objdump` | x86-64 与 ARM64 目标的全部指令边界 | 100% 精确一致 |
 | 2. 真机硬件 CPU | Apple Silicon ARM64（`sledge diff`）、Rosetta x86-64、原生 Linux x86-64 | 100% 一致 |
 | 3. 具体解释器回放 | `sym`、`concolic`、`hybrid`、`rop`、`minimize` 的每条结论 | 强制 `verified=yes` |
-| 4. 真实 GCC PIE + AddressSanitizer | CI 编译未插桩 `gcc -fPIE -pie` 靶标（`targets/linux/pie/`）对比 `-fsanitize=address` | `ShadowHeap` 与真机 ASan 报告 100% 匹配（`heap-buffer-overflow` / `heap-use-after-free` / `double-free`） |
+| 4. 真实 GCC PIE + ASan / Canary / glibc | CI 编译 6 个未插桩 `gcc -fPIE -pie` 靶标（`targets/linux/pie/`） | 与真机 ASan（OOB / UAF / Double-Free / CWE-190 整数回绕）、真机 `-fstack-protector-strong` `SIGABRT` 及真机 glibc `strcmp` 100% 匹配 |
 | 5. Micro-IR vs CPU 位精确差分 | `ir.exec_ir_concrete()` 对比 `CPU` 与 `Arm64CPU`（`tests/test_ir_diff.py`） | x86-64 与 ARM64 寄存器、标志位与 PC 逐位一致 |
 
 ---
@@ -239,7 +239,12 @@ flowchart LR
 | `mul_overflow` | x86-64 ELF | 校验 `n`、拷贝 `4*n` | `sym` | `hijack:win` | 118 状态 / 45 ms | **通过**（`FLAG{mul_overflow}`） |
 | `heap_overflow` | x86-64 ELF | 相邻对象覆盖 | `sym` | `hijack:win` | 1 状态 / 1 ms | **通过**（`FLAG{heap_overflow}`） |
 | `rop_only` | x86-64 ELF | 无 `win` 栈溢出 | `rop` | `rop` | offset 72 / 4 ms | **通过**（`execve`） |
-| 动态 PIE 测试集 | x86-64 PIE ELF | 堆 OOB / UAF / Double-Free / Canary | `sym` / `hybrid` | `bug` | < 50 ms（`test_dynamic_heap.py`） | **通过** |
+| `arx_cipher` | **x86-64 & ARM64** | 4 轮 ARX 分组密码 Crackme | `sym` | `reach:win` | 3 状态、166 冲突 / 57–62 ms | **通过**（`SLEDGE30` → `FLAG{arx_4rounds_broken}`） |
+| `switch_vm` | **x86-64 & ARM64** | 7 指令字节码 VM Crackme | `sym` | `reach:win` | 31 状态 / 26 ms | **通过**（`OK30` → `FLAG{vm_bytecode_owned}`） |
+| `bomb_recursion` | **x86-64 & ARM64** | CMU Bomb Phase 4 递归二分 | `bfs` | `reach:win` | 49 状态 / 30–32 ms | **通过**（`FLAG{bomb_phase4_defused}`） |
+| `maze_ctf` | **x86-64 & ARM64** | 2D ASCII 迷宫路径求解 | `bfs` | `reach:win` | 889 状态 / 1.36–1.45 s | **通过**（`DDSSDDSS` → `FLAG{maze_escaped}`） |
+| `bomb_cipher` | **x86-64 & ARM64** | CMU Bomb Phase 5 查表替换 | `sym-mem` | `reach:win` | 127 状态 / 2.85–4.06 s | **通过**（`FLAG{bomb_phase5_defused}`） |
+| 真实 GCC PIE 套件 (6) | x86-64 PIE ELF | OOB / UAF / Double-Free / CWE-190 / Canary / `strcmp` | `sym` / `hybrid` | `bug` / `reach` | CI 真机 ASan 与 glibc 验证 | **通过**（`verify_asan_oracle.py`） |
 
 ---
 
