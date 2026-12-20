@@ -14,7 +14,10 @@ import json
 import sys
 
 from . import __version__, arm64, ir, lift_arm64, lift_x86, x86
+from .audit import audit_binary
 from .cpu import CPU
+from .decompile import decompile_function
+from .equiv import check_program_equiv
 from .hybrid import HybridEngine
 from .loader import load
 from .minimize import minimize_input
@@ -115,6 +118,46 @@ TOOLS = [
                 "input_size": {"type": "integer", "default": 64},
             },
             "required": ["binary", "output"],
+        },
+    },
+    {
+        "name": "sledge_decompile",
+        "description": "Decompile an x86-64 or ARM64 function to C-like pseudocode via Sledge Micro-IR with resolved symbols and string literals.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": {"type": "string"},
+                "func": {"type": "string", "description": "Optional symbol name or hex address (default: entry)"},
+                "max_blocks": {"type": "integer", "default": 32},
+            },
+            "required": ["binary"],
+        },
+    },
+    {
+        "name": "sledge_equiv",
+        "description": "Formally prove two binaries equivalent (same-arch or cross-arch x86-64 vs ARM64) or synthesize a verified counterexample/patch witness.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary_a": {"type": "string"},
+                "binary_b": {"type": "string"},
+                "input_size": {"type": "integer", "default": 32},
+                "backend": {"type": "string", "enum": ["cdcl", "z3", "auto"], "default": "cdcl"},
+            },
+            "required": ["binary_a", "binary_b"],
+        },
+    },
+    {
+        "name": "sledge_audit",
+        "description": "One-command binary security audit: checksec hardening inspection + automated verified memory-safety & control-flow hijack sweep.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": {"type": "string"},
+                "input_size": {"type": "integer", "default": 64},
+                "time_limit": {"type": "number", "default": 4.0},
+            },
+            "required": ["binary"],
         },
     },
 ]
@@ -233,6 +276,26 @@ def _call_tool(name: str, args: dict) -> dict:
             "found": bool(res.get("found")),
             "verified": bool(res.get("verified")),
         }
+
+    if name == "sledge_decompile":
+        img = load(args["binary"])
+        start = _resolve(img, args["func"]) if args.get("func") else img.entry
+        return decompile_function(img, start=start, name=args.get("func"),
+                                  max_blocks=int(args.get("max_blocks", 32)))
+
+    if name == "sledge_equiv":
+        img_a = load(args["binary_a"])
+        img_b = load(args["binary_b"])
+        res = check_program_equiv(img_a, img_b, input_size=int(args.get("input_size", 32)),
+                                  backend=args.get("backend", "cdcl"))
+        out = dict(res)
+        out.pop("witness", None)
+        return out
+
+    if name == "sledge_audit":
+        img = load(args["binary"])
+        return audit_binary(img, input_size=int(args.get("input_size", 64)),
+                            time_limit=float(args.get("time_limit", 4.0)))
 
     raise KeyError(f"unknown tool {name!r}")
 

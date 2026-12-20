@@ -25,7 +25,10 @@ Sledge 集成了零依赖的全栈二进制分析能力（双架构加载器与�
 - **零求解器动态污点与有界符号内存**：毫秒级逐字节污点追踪（`sledge taint`，精准定位影响分支、地址与间接控制流的输入偏移），并支持在分叉模式下按需启用有界 ITE 符号数组读取（`--sym-mem`）。
 - **五重独立验证 Oracle**：`objdump` 指令边界对齐、真机硬件 CPU 差分（Apple Silicon / Rosetta / Linux）、具体解释器回放、**真实 `gcc -fPIE -pie` 动态二进制与真机 AddressSanitizer（ASan）交叉校验**，以及 **Micro-IR vs CPU 位精确等价差分**。
 - **可插拔求解器后端**：内置零依赖确定性 CDCL SAT 求解器（严格维护 `learnt[1]` 不变量的 2WL、1-UIP 冲突学习、LBD 子句回收、VSIDS、Luby 重启、增量 Assumptions），同时支持无缝切换 **Z3 SMT 后端**（`--backend auto|cdcl|z3`）。
-- **输入最小化、交互战报与 MCP Server**：内置 Delta Debugging + 逐字节角色归因（`sledge minimize`）、离线单文件交互式 HTML 报告（`sledge report`）以及零依赖 JSON-RPC 2.0 **MCP Server**（`sledge mcp`，7 个工具）。
+- **双架构代数反编译器（`sledge decompile`）**：从 x86-64 与 ARM64 机器码自动恢复函数 CFG，通过 Micro-IR 化简并输出带符号名、字符串字面量与折叠代数表达式的伪 C 代码。
+- **跨架构形式化等价证明与补丁验证（`sledge equiv`）**：基于位向量 Miter 公式**数学证明**两个二进制行为完全等价（甚至支持 **x86-64 vs ARM64 跨架构证明**！），或合成经过双方真机回放验证的差异/补丁反例输入。
+- **一键二进制安全审计（`sledge audit`）**：集成 `checksec`（`PIE`、`NX`、`Canary`、`CET`）、高危函数扫描，并自动拉起混合引擎完成内存安全与控制流劫持验证 + 最小化输出。
+- **输入最小化、交互战报与 MCP Server**：内置 Delta Debugging + 逐字节角色归因（`sledge minimize`）、离线单文件交互式 HTML 报告（`sledge report`）以及零依赖 JSON-RPC 2.0 **MCP Server**（`sledge mcp`，10 个工具）。
 
 ---
 
@@ -125,6 +128,31 @@ $ python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --sym-m
     cost       : 1 states, 0 forks, 65 feasibility queries, 26 conflicts, backend=cdcl, 0.0321s
 ```
 
+### 6. 双架构反编译（`sledge decompile`）、跨架构形式化等价证明（`sledge equiv`）与一键审计（`sledge audit`）
+
+```console
+$ python3 -m sledge decompile targets/arm64/bin/license_arm64 --func win
+// Decompiled by Sledge Micro-IR (arm64) @ 0x100000480
+u64 win(void) {
+    local_18 = 1;
+    sys3(4, 1, flag /* "FLAG{arm64_cracked}\n" */, 0x14);
+  loc_1000004a8:
+    sys3(stack_8, 0, 0, 0);
+  ...
+}
+
+$ python3 -m sledge equiv targets/bin/license targets/arm64/bin/license_arm64 --input-size 8
+[+] PROVEN EQUIVALENT: targets/bin/license (x86_64) == targets/arm64/bin/license_arm64 (arm64)
+    cost       : 2 x 2 paths, 2 miter queries, backend=cdcl, 0.0151s
+
+$ python3 -m sledge audit targets/bin/stack_smash
+[=] Sledge Security Audit: targets/bin/stack_smash
+    arch/abi   : x86_64 (macho)  dynamic=no
+    hardening  : PIE=OFF  NX=on  Canary=OFF  CET=off
+    verdict    : VULNERABLE_VERIFIED (1 verified findings, 0.0439s)
+      [1] CONTROL-FLOW HIJACK: controlled input bytes [25, 26, 27, 28, 29, 30, 31, 32]
+```
+
 ---
 
 ## 系统架构
@@ -179,7 +207,7 @@ flowchart LR
 }
 ```
 
-提供 7 个标准 MCP 工具：`sledge_info`、`sledge_disasm`、`sledge_ir`（支持 x86-64 与 ARM64）、`sledge_taint`、`sledge_run`、`sledge_minimize`、`sledge_report`。
+提供 10 个标准 MCP 工具：`sledge_info`、`sledge_disasm`、`sledge_ir`、`sledge_decompile`、`sledge_taint`、`sledge_run`、`sledge_equiv`、`sledge_audit`、`sledge_minimize`、`sledge_report`。
 
 ---
 
@@ -229,6 +257,9 @@ python3 -m sledge ir       <binary> [--start SYM] --summary                # 提
 python3 -m sledge taint    <binary> --input-hex <hex>                      # 零求解器逐字节动态污点追踪
 python3 -m sledge run      <binary> --goal reach:win --engine hybrid       # sym | concolic | hybrid (--backend cdcl|z3|auto --sym-mem)
 python3 -m sledge run      <pie.elf> --goal bug --engine hybrid            # Shadow Heap OOB/UAF/Double-Free/Canary 检测
+python3 -m sledge decompile <binary> [--func SYM]                          # 反编译 x86-64 或 ARM64 函数为伪 C 代码
+python3 -m sledge equiv    <bin_a> <bin_b> --input-size 32                 # 形式化等价证明 / 补丁差异反例合成
+python3 -m sledge audit    <binary>                                        # Checksec + 自动验证式安全审计
 python3 -m sledge minimize <binary> --goal hijack:win                      # Delta Debugging 最小化与字节归因
 python3 -m sledge report   <binary> --goal reach:win --out report.html     # 生成离线交互式 HTML 报告
 python3 -m sledge fuzz     <binary> --goal reach:win --guided              # 边覆盖率 + CMP 字典引导 Fuzzer
@@ -249,7 +280,8 @@ python3 -m sledge mcp                                                      # 启
 | `sledge/memory.py`、`sledge/models.py` | 写时拷贝分页内存（`CoWMemory`）、libc 语义模型与 `ShadowHeap` |
 | `sledge/bv.py`、`sledge/bitblast.py`、`sledge/sat.py`、`sledge/solver.py` | Hash-consed BV DAG、Tseitin 位爆破、CDCL 求解器（2WL+1-UIP+LBD）与 `SolverBackend` |
 | `sledge/sym.py`、`sledge/hybrid.py` | 符号/Concolic 引擎、`CoverageFuzzer` 与 Driller 风格 `HybridEngine` |
-| `sledge/minimize.py`、`sledge/report.py`、`sledge/mcp_server.py` | Delta Debugging 最小化器、交互式 HTML 报告生成器与 stdio MCP Server |
+| `sledge/decompile.py`、`sledge/equiv.py`、`sledge/audit.py` | 双架构 Micro-IR 反编译器、形式化 Miter 等价/补丁验证器与 Checksec 审计器 |
+| `sledge/minimize.py`、`sledge/report.py`、`sledge/mcp_server.py` | Delta Debugging 最小化器、交互式 HTML 报告生成器与 10 工具 stdio MCP Server |
 | `sledge/rop.py`、`sledge/cli.py` | Gadget 验证器与命令行统一入口 |
 
 ---

@@ -12,7 +12,10 @@ import time
 
 import shutil
 
+from .audit import audit_binary, checksec
 from .cpu import CPU
+from .decompile import decompile_function
+from .equiv import check_program_equiv
 from .hybrid import CoverageFuzzer, HybridEngine
 from .ir import pretty as ir_pretty, summarize_block
 from .lift_arm64 import lift_block as lift_arm64_block
@@ -230,6 +233,74 @@ def cmd_report(args) -> int:
     print(f"[+] HTML report written to {args.out} ({len(html_doc):,} bytes, "
           f"found={res.get('found')}, verified={res.get('verified')})")
     return 0 if res.get("found") and res.get("verified") else 1
+
+
+def cmd_decompile(args) -> int:
+    image = load(args.binary)
+    start = resolve(image, args.target_func) if args.target_func else image.entry
+    out = decompile_function(image, start=start, name=args.target_func,
+                             max_blocks=args.max_blocks)
+    if args.json:
+        print(json.dumps(out, indent=2))
+        return 0
+    print(out["code"])
+    return 0
+
+
+def cmd_equiv(args) -> int:
+    img_a = load(args.binary_a)
+    img_b = load(args.binary_b)
+    res = check_program_equiv(img_a, img_b, input_size=args.input_size,
+                              max_states=args.max_states, backend=args.backend)
+    if args.json:
+        out = dict(res)
+        out.pop("witness", None)
+        print(json.dumps(out, indent=2))
+        return 0 if res["equivalent"] else 1
+    st = res["stats"]
+    if res["equivalent"]:
+        tag = "PROVEN EQUIVALENT" if res["proven"] else "EQUIVALENT (bounded)"
+        print(f"[+] {tag}: {args.binary_a} ({res['arch_a']}) == {args.binary_b} ({res['arch_b']})")
+        print(f"    cost       : {st['paths_a']} x {st['paths_b']} paths, "
+              f"{st['miter_queries']} miter queries, backend={st['backend']}, {st['elapsed']}s")
+        return 0
+    print(f"[!] DIVERGENCE FOUND: {args.binary_a} ({res['arch_a']}) != {args.binary_b} ({res['arch_b']})")
+    print(f"    witness    : {res['witness_hex']}")
+    oa, ob = res["outcome_a"], res["outcome_b"]
+    print(f"    binary A   : status={oa['status']} exit={oa['exit_code']} cause={oa['cause']!r} out={oa['stdout']!r}")
+    print(f"    binary B   : status={ob['status']} exit={ob['exit_code']} cause={ob['cause']!r} out={ob['stdout']!r}")
+    print(f"    cost       : {st['paths_a']} x {st['paths_b']} paths, "
+          f"{st['miter_queries']} miter queries, backend={st['backend']}, {st['elapsed']}s")
+    return 1
+
+
+def cmd_audit(args) -> int:
+    image = load(args.binary)
+    res = audit_binary(image, input_size=args.input_size,
+                       time_limit=args.time_limit, backend=args.backend)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    cs = res["checksec"]
+    print(f"[=] Sledge Security Audit: {res['binary']}")
+    print(f"    arch/abi   : {cs['arch']} ({cs['abi']})  dynamic={'yes' if cs['dynamic'] else 'no'}")
+    print(f"    hardening  : PIE={'on' if cs['pie'] else 'OFF'}  "
+          f"NX={'on' if cs['nx'] else 'OFF'}  "
+          f"Canary={'on' if cs['canary'] else 'OFF'}  "
+          f"CET={'on' if cs['cet_ibt'] else 'off'}")
+    print(f"    surface    : {cs['indirect_calls']} indirect calls, "
+          f"{len(cs['dangerous_sinks'])} dangerous imports")
+    for sink in cs["dangerous_sinks"]:
+        print(f"      - {sink['symbol']}: {sink['reason']}")
+    print(f"    verdict    : {res['verdict']} ({len(res['findings'])} verified findings, {res['elapsed']}s)")
+    for idx, f in enumerate(res["findings"], 1):
+        if f["class"] == "memory_safety":
+            print(f"      [{idx}] MEMORY SAFETY ({f['kind']}): {f['detail']}")
+            print(f"          minimal_input ({f['minimal_len']}B): {f['minimal_hex']}")
+        else:
+            print(f"      [{idx}] CONTROL-FLOW HIJACK: controlled input bytes {f['controlled_offsets']}")
+            print(f"          verified_input: {f['input_hex']}")
+    return 0
 
 
 def cmd_mcp(_args) -> int:
@@ -503,6 +574,30 @@ def build_parser() -> argparse.ArgumentParser:
     t_p.add_argument("--max-steps", type=int, default=100_000)
     t_p.add_argument("--json", action="store_true")
     t_p.set_defaults(func=cmd_taint)
+
+    dec_p = sub.add_parser("decompile", help="decompile a function (x86-64 or ARM64) to C-like pseudocode")
+    dec_p.add_argument("binary")
+    dec_p.add_argument("--func", dest="target_func", help="symbol name or hex address (default: entry)")
+    dec_p.add_argument("--max-blocks", type=int, default=32)
+    dec_p.add_argument("--json", action="store_true")
+    dec_p.set_defaults(func=cmd_decompile)
+
+    eq_p = sub.add_parser("equiv", help="formally prove equivalence or find a patch/divergence witness")
+    eq_p.add_argument("binary_a")
+    eq_p.add_argument("binary_b")
+    eq_p.add_argument("--input-size", type=int, default=32)
+    eq_p.add_argument("--max-states", type=int, default=2000)
+    eq_p.add_argument("--backend", choices=("cdcl", "z3", "auto"), default="cdcl")
+    eq_p.add_argument("--json", action="store_true")
+    eq_p.set_defaults(func=cmd_equiv)
+
+    au_p = sub.add_parser("audit", help="one-command checksec + automated verified vulnerability audit")
+    au_p.add_argument("binary")
+    au_p.add_argument("--input-size", type=int, default=64)
+    au_p.add_argument("--time-limit", type=float, default=4.0)
+    au_p.add_argument("--backend", choices=("cdcl", "z3", "auto"), default="cdcl")
+    au_p.add_argument("--json", action="store_true")
+    au_p.set_defaults(func=cmd_audit)
 
     mcp_p = sub.add_parser("mcp", help="run JSON-RPC 2.0 MCP server over stdio")
     mcp_p.set_defaults(func=cmd_mcp)

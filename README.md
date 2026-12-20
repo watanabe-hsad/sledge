@@ -25,7 +25,10 @@ Sledge pairs a compact, zero-dependency execution stack (Mach-O & static/PIE ELF
 - **Zero-Solver Dynamic Taint & Bounded Symbolic Memory**: millisecond byte-level provenance tracking across branches, addresses, and indirect control flow (`sledge taint`), plus opt-in bounded ITE symbolic array reads in fork mode (`--sym-mem`).
 - **Five Independent Verification Oracles**: `objdump` instruction boundaries, real hardware CPU differential testing (Apple Silicon / Rosetta / Linux), concrete replay, **real GCC-compiled PIE binaries cross-verified against AddressSanitizer (`-fsanitize=address`)**, and **Micro-IR vs CPU bit-exact equivalence**.
 - **Pluggable Constraint Solver**: deterministic built-in CDCL SAT solver (2-watched-literals with `learnt[1]` invariant, 1-UIP, LBD clause reduction, VSIDS, Luby restarts, incremental assumptions) plus an optional **Z3 SMT backend** (`--backend auto|cdcl|z3`).
-- **Input Minimization, Visual Reports & MCP Server**: built-in Delta Debugging + per-byte role attribution (`sledge minimize`), offline interactive HTML CFG & byte-heatmap reports (`sledge report`), and a zero-dependency JSON-RPC 2.0 **MCP server** (`sledge mcp`, 7 tools).
+- **Dual-Architecture Algebraic Decompiler (`sledge decompile`)**: recovers intra-procedural CFGs and lifts x86-64 & ARM64 machine code via Micro-IR into readable C-like pseudocode with resolved symbols, string literals, and folded algebraic expressions.
+- **Cross-Architecture Formal Equivalence & Patch Verification (`sledge equiv`)**: builds bit-vector Miter formulas to **mathematically prove** two binaries equivalent (including **x86-64 vs ARM64**!) or synthesize a verified concrete divergence/patch witness.
+- **One-Command Security Auditor (`sledge audit`)**: built-in `checksec` (`PIE`, `NX`, `Canary`, `CET`), dangerous sink scan, and automatic verified memory-safety & control-flow-hijack discovery + minimization.
+- **Input Minimization, Visual Reports & MCP Server**: built-in Delta Debugging + per-byte role attribution (`sledge minimize`), offline interactive HTML CFG & byte-heatmap reports (`sledge report`), and a zero-dependency JSON-RPC 2.0 **MCP server** (`sledge mcp`, 10 tools).
 
 ---
 
@@ -125,6 +128,31 @@ $ python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --sym-m
     cost       : 1 states, 0 forks, 65 feasibility queries, 26 conflicts, backend=cdcl, 0.0321s
 ```
 
+### 6. Dual-Arch Algebraic Decompiler (`sledge decompile`), Cross-Arch Formal Equivalence (`sledge equiv`) & One-Command Audit (`sledge audit`)
+
+```console
+$ python3 -m sledge decompile targets/arm64/bin/license_arm64 --func win
+// Decompiled by Sledge Micro-IR (arm64) @ 0x100000480
+u64 win(void) {
+    local_18 = 1;
+    sys3(4, 1, flag /* "FLAG{arm64_cracked}\n" */, 0x14);
+  loc_1000004a8:
+    sys3(stack_8, 0, 0, 0);
+  ...
+}
+
+$ python3 -m sledge equiv targets/bin/license targets/arm64/bin/license_arm64 --input-size 8
+[+] PROVEN EQUIVALENT: targets/bin/license (x86_64) == targets/arm64/bin/license_arm64 (arm64)
+    cost       : 2 x 2 paths, 2 miter queries, backend=cdcl, 0.0151s
+
+$ python3 -m sledge audit targets/bin/stack_smash
+[=] Sledge Security Audit: targets/bin/stack_smash
+    arch/abi   : x86_64 (macho)  dynamic=no
+    hardening  : PIE=OFF  NX=on  Canary=OFF  CET=off
+    verdict    : VULNERABLE_VERIFIED (1 verified findings, 0.0439s)
+      [1] CONTROL-FLOW HIJACK: controlled input bytes [25, 26, 27, 28, 29, 30, 31, 32]
+```
+
 ---
 
 ## Architecture
@@ -179,7 +207,7 @@ Run `python3 -m sledge mcp` to expose Sledge over stdio (JSON-RPC 2.0) to any MC
 }
 ```
 
-Exposed tools: `sledge_info`, `sledge_disasm`, `sledge_ir` (x86-64 & ARM64), `sledge_taint`, `sledge_run`, `sledge_minimize`, `sledge_report`.
+Exposed tools (10): `sledge_info`, `sledge_disasm`, `sledge_ir`, `sledge_decompile`, `sledge_taint`, `sledge_run`, `sledge_equiv`, `sledge_audit`, `sledge_minimize`, `sledge_report`.
 
 ---
 
@@ -229,6 +257,9 @@ python3 -m sledge ir       <binary> [--start SYM] --summary                # Lif
 python3 -m sledge taint    <binary> --input-hex <hex>                      # Zero-solver byte-level taint analysis
 python3 -m sledge run      <binary> --goal reach:win --engine hybrid       # sym | concolic | hybrid (--backend cdcl|z3|auto --sym-mem)
 python3 -m sledge run      <pie.elf> --goal bug --engine hybrid            # Shadow Heap OOB/UAF/double-free/canary
+python3 -m sledge decompile <binary> [--func SYM]                          # Decompile x86-64 or ARM64 to C-like pseudocode
+python3 -m sledge equiv    <bin_a> <bin_b> --input-size 32                 # Formal equivalence proof / patch witness
+python3 -m sledge audit    <binary>                                        # Checksec + automated verified vulnerability audit
 python3 -m sledge minimize <binary> --goal hijack:win                      # Delta Debugging + per-byte attribution
 python3 -m sledge report   <binary> --goal reach:win --out report.html     # Self-contained interactive HTML report
 python3 -m sledge fuzz     <binary> --goal reach:win --guided              # Edge-coverage + CMP-dictionary fuzzer
@@ -249,7 +280,8 @@ python3 -m sledge mcp                                                      # Sta
 | `sledge/memory.py`, `sledge/models.py` | Copy-on-Write paged memory (`CoWMemory`), libc semantic models, and `ShadowHeap` |
 | `sledge/bv.py`, `sledge/bitblast.py`, `sledge/sat.py`, `sledge/solver.py` | Hash-consed BV DAG, Tseitin bit-blaster, CDCL SAT solver (2WL+1-UIP+LBD), and `SolverBackend` |
 | `sledge/sym.py`, `sledge/hybrid.py` | Symbolic/concolic explorer, `CoverageFuzzer`, and Driller-style `HybridEngine` |
-| `sledge/minimize.py`, `sledge/report.py`, `sledge/mcp_server.py` | Delta Debugging minimizer, interactive HTML report generator, and stdio MCP server |
+| `sledge/decompile.py`, `sledge/equiv.py`, `sledge/audit.py` | Dual-arch Micro-IR decompiler, formal Miter equivalence/patch verifier, and checksec auditor |
+| `sledge/minimize.py`, `sledge/report.py`, `sledge/mcp_server.py` | Delta Debugging minimizer, interactive HTML report generator, and 10-tool stdio MCP server |
 | `sledge/rop.py`, `sledge/cli.py` | Gadget verifier and unified CLI |
 
 ---

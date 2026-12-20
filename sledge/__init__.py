@@ -6,6 +6,9 @@ from .loader import load
 from .cpu import CPU
 from .sym import SymbolicExecutor
 from .hybrid import CoverageFuzzer, HybridEngine
+from .audit import audit_binary, checksec
+from .decompile import decompile_function
+from .equiv import check_program_equiv
 from .minimize import minimize_input
 from .report import generate_html_report
 from .taint import trace_taint
@@ -15,7 +18,9 @@ from .solver import SolverBackend, BuiltinCDCLBackend, make_backend
 __all__ = [
     "MachO", "ELF", "load", "CPU", "SymbolicExecutor",
     "CoverageFuzzer", "HybridEngine", "minimize_input", "generate_html_report",
-    "trace_taint", "ShadowHeap", "MemorySafetyBug", "SolverBackend",
-    "BuiltinCDCLBackend", "make_backend",
+    "trace_taint", "decompile_function", "check_program_equiv",
+    "audit_binary", "checksec",
+    "ShadowHeap", "MemorySafetyBug", "SolverBackend", "BuiltinCDCLBackend",
+    "make_backend",
 ]
-__version__ = "2.0.0"
+__version__ = "3.0.0"
