@@ -497,7 +497,8 @@ class Arm64SymbolicExecutor:
     def __init__(self, image, max_states: int = 200_000,
                  max_steps: int = 200_000, time_limit: float | None = None,
                  trace: bool = False, prune: bool = True, concolic: bool = False,
-                 input_size: int = 64, backend: str = "cdcl"):
+                 input_size: int = 64, backend: str = "cdcl",
+                 symbolic_memory: bool = False, max_sym_addrs: int = 64):
         self.image = image
         self.max_states = max_states
         self.max_steps = max_steps
@@ -505,6 +506,8 @@ class Arm64SymbolicExecutor:
         self.trace = trace
         self.prune = prune
         self.concolic = concolic
+        self.symbolic_memory = symbolic_memory
+        self.max_sym_addrs = max_sym_addrs
         self.model = None
         self.branches: list[tuple[tuple, object]] = []
         self.branch_pcs: list[int] = []
