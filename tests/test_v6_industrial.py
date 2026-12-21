@@ -102,6 +102,19 @@ class UnderConstrainedRealWorldParsersTest(unittest.TestCase):
         self.assertFalse(res["found"])
         self.assertEqual(res["reason"], "exhausted")
 
+    def test_x86_movbe_gcc_o2_big_endian_idiom(self):
+        # 66 44 0f 38 f0 47 04 -> movbe r8w, word ptr [rdi + 4]
+        from sledge import x86
+        img = _StubImage(b"\x66\x44\x0f\x38\xf0\x47\x04\xc3", arch="x86_64")
+        c = CPU(img)
+        p = c.heap.malloc(8)
+        c.mem.write(p, b"\x00\x00\x00\x00\x12\x34\x00\x00")
+        c.regs[7] = p
+        ins = x86.decode(c.mem, img.entry)
+        self.assertEqual(ins.op, "movbe")
+        c._exec(ins)
+        self.assertEqual(c.regs[8] & 0xFFFF, 0x1234)
+
 
 class PerformanceAndTriArchDynamicABITest(unittest.TestCase):
     def test_zero_copy_image_bytes_and_shadow_heap_bisect(self):

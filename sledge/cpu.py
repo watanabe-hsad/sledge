@@ -502,6 +502,11 @@ class CPU:
             raw = self.read_op(insn.dst, insn).to_bytes(sz, "little")
             self.write_op(insn.dst, insn, int.from_bytes(raw, "big"))
             return None
+        if op == "movbe":
+            sz = insn.dst.size
+            raw = self.read_op(insn.src, insn).to_bytes(sz, "little")
+            self.write_op(insn.dst, insn, int.from_bytes(raw, "big"))
+            return None
         if op == "bt":
             a = self.read_op(insn.dst, insn)
             bit_idx = self.read_op(insn.src, insn) & (insn.dst.size * 8 - 1)

@@ -164,9 +164,8 @@ def lift_insn(insn: x86.Insn) -> list[Stmt]:
             _write_op(insn.dst, insn, GetTmp("xchg_b", w)),
             _write_op(insn.src, insn, GetTmp("xchg_a", w)),
         ]
-    if op == "bswap":
-        w = insn.dst.size * 8
-        a = _read_op(insn.dst, insn)
+    if op in ("bswap", "movbe"):
+        a = _read_op(insn.dst if op == "bswap" else insn.src, insn)
         nbytes = insn.dst.size
         parts = [Extract(a, 8 * i + 7, 8 * i) for i in range(nbytes)]
         res: Expr = parts[0]

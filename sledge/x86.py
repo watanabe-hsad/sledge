@@ -570,6 +570,14 @@ def decode(mem, addr: int) -> Insn:
         if op2 in (0x29, 0x7F):           # movaps / movdqu / movdqa store
             xreg, xrm = modrm_xmm()
             return finish("vmov", dst=xrm, src=xreg, isize=16)
+        if op2 == 0x38:
+            op3 = r.rb()
+            if op3 in (0xF0, 0xF1):       # movbe r, m / movbe m, r (GCC -O2 big-endian idiom)
+                _reg, rm = modrm(size)
+                if op3 == 0xF0:
+                    return finish("movbe", dst=Reg(_reg, size), src=rm, isize=size)
+                return finish("movbe", dst=rm, src=Reg(_reg, size), isize=size)
+            raise DecodeError(addr, r.raw(), f"unsupported 0F 38 {op3:02x}")
         if op2 in (0x57, 0xEF):           # xorps / pxor
             xreg, xrm = modrm_xmm()
             return finish("vxor", dst=xreg, src=xrm, isize=16)

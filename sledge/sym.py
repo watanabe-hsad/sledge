@@ -725,6 +725,16 @@ class SymbolicExecutor:
             self.write_op(st, insn.dst, insn, res)
             st.rip = nxt
             return None
+        if op == "movbe":
+            a = self.read_op(st, insn.src, insn)
+            nbytes = insn.dst.size
+            parts = [bv.b_extract(a, 8 * i + 7, 8 * i) for i in range(nbytes)]
+            res = parts[0]
+            for p in parts[1:]:
+                res = bv.b_concat(res, p)
+            self.write_op(st, insn.dst, insn, res)
+            st.rip = nxt
+            return None
         if op == "bt":
             a = self.read_op(st, insn.dst, insn)
             idx = self.read_op(st, insn.src, insn)
