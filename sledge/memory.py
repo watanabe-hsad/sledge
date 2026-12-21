@@ -61,3 +61,53 @@ class CoWMemory:
     @property
     def page_count(self) -> int:
         return len(self._pages)
+
+
+class ImageBytes:
+    """Zero-copy read-only byte view over a loaded binary image plus small overlays.
+
+    Replaces O(binary_size) per-byte Python dicts with O(segments) slice lookups
+    so constructing a ``SymbolicExecutor`` on large binaries is O(1) in time & RAM.
+    """
+
+    __slots__ = ("_segs", "_overlays")
+
+    def __init__(self, image, overlays: dict[int, int] | None = None):
+        segs = []
+        data = image.data
+        for seg in image.segments:
+            if seg.filesize:
+                end = seg.vmaddr + seg.filesize
+                segs.append((seg.vmaddr, end, memoryview(data)[seg.fileoff:seg.fileoff + seg.filesize]))
+        self._segs = tuple(segs)
+        self._overlays: dict[int, int] = dict(overlays) if overlays else {}
+
+    def put_bytes(self, addr: int, raw: bytes) -> None:
+        ov = self._overlays
+        for i, b in enumerate(raw):
+            ov[addr + i] = b
+
+    def get(self, addr: int, default: int = 0) -> int:
+        v = self._overlays.get(addr)
+        if v is not None:
+            return v
+        for start, end, mv in self._segs:
+            if start <= addr < end:
+                return mv[addr - start]
+        return default
+
+    def rb(self, addr: int) -> int:
+        return self.get(addr, 0)
+
+    def read(self, addr: int, n: int) -> bytes:
+        ov = self._overlays
+        if not ov:
+            for start, end, mv in self._segs:
+                if start <= addr and addr + n <= end:
+                    off = addr - start
+                    return bytes(mv[off:off + n])
+        return bytes(self.get(addr + i, 0) for i in range(n))
+
+    def read_int(self, addr: int, size: int) -> int:
+        return int.from_bytes(self.read(addr, size), "little")
+

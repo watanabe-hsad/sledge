@@ -219,6 +219,19 @@ def decode(mem, addr: int) -> Arm64Insn:
         return Arm64Insn(addr, word, op, w=w, rd=rd, rn=rn, imm=mask,
                          set_flags=(opc == 3))
 
+    # ------------------------------------------------------------ Data-proc (1 src): RBIT/REV/CLZ
+    if (word & 0x7FFF0000) == 0x5AC00000:
+        opcode = (word >> 10) & 0x3F
+        op = {
+            0x00: "rbit",
+            0x01: "rev16",
+            0x02: "rev" if w == 32 else "rev32",
+            0x03: "rev" if w == 64 else None,
+            0x04: "clz",
+        }.get(opcode)
+        if op is not None:
+            return Arm64Insn(addr, word, op, w=w, rd=rd, rn=rn)
+
     # ------------------------------------------------------------ MOVZ/MOVN/MOVK
     if (word & 0x1F800000) == 0x12800000:
         opc = (word >> 29) & 3

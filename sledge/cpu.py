@@ -32,8 +32,11 @@ class Memory:
     PAGE_SIZE = 1 << PAGE_BITS
     PAGE_MASK = PAGE_SIZE - 1
 
-    def __init__(self):
-        self.pages: dict[int, bytearray] = {}
+    def __init__(self, pages: dict[int, bytearray] | None = None):
+        self.pages: dict[int, bytearray] = pages if pages is not None else {}
+
+    def clone(self) -> "Memory":
+        return Memory({k: bytearray(v) for k, v in self.pages.items()})
 
     def page(self, addr: int, create: bool = False):
         pno = addr >> self.PAGE_BITS
@@ -100,16 +103,20 @@ class CPU:
 
     def __init__(self, image: MachO, stdin: bytes = b"", max_steps: int = 200_000,
                  stack_top: int = 0x7FF000000000, record: bool = False,
-                 track_cov: bool = False):
+                 track_cov: bool = False, base_mem: Memory | None = None,
+                 icache: dict | None = None):
         self.image = image
-        self.mem = Memory()
-        for seg in image.segments:
-            if seg.filesize:
-                self.mem.write(seg.vmaddr, image.data[seg.fileoff:seg.fileoff + seg.filesize])
-        for slot_addr, target_val in getattr(image, "reloc_patches", {}).items():
-            self.mem.write_int(slot_addr, 8, target_val)
-        # Initialize TLS stack canary slot (fs:0x28)
-        self.mem.write_int(TLS_BASE + 0x28, 8, STACK_CANARY)
+        if base_mem is not None:
+            self.mem = base_mem.clone()
+        else:
+            self.mem = Memory()
+            for seg in image.segments:
+                if seg.filesize:
+                    self.mem.write(seg.vmaddr, image.data[seg.fileoff:seg.fileoff + seg.filesize])
+            for slot_addr, target_val in getattr(image, "reloc_patches", {}).items():
+                self.mem.write_int(slot_addr, 8, target_val)
+            # Initialize TLS stack canary slot (fs:0x28)
+            self.mem.write_int(TLS_BASE + 0x28, 8, STACK_CANARY)
         self.heap = ShadowHeap()
         self.extern_stubs: dict[int, str] = getattr(image, "extern_stubs", {})
         self.regs = [0] * 16
@@ -129,7 +136,7 @@ class CPU:
         self.edges: set[int] = set()
         self.cmp_log: list[tuple[int, int, int]] = []
         self._prev_pc = 0
-        self.icache: dict[int, x86.Insn] = {}
+        self.icache: dict[int, x86.Insn] = icache if icache is not None else {}
         self.abi = getattr(image, "abi", "macho")
         self.execve_args = None
         self.bug: MemorySafetyBug | None = None

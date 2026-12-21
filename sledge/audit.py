@@ -63,7 +63,8 @@ def checksec(image) -> dict:
         if nm in all_names or nm in clean_names:
             sinks.append({"symbol": nm, "reason": desc})
 
-    # Lightweight text scan for CET (endbr64), fs:0x28 canary loads, and indirect calls
+    # Fault-tolerant text scan for CET (endbr64), fs:0x28 canary loads, and indirect calls.
+    # Skips inline data/jump-table bytes rather than aborting the scan on a single decode error.
     cet = False
     indirect_calls = 0
     try:
@@ -72,24 +73,35 @@ def checksec(image) -> dict:
         pc, stop = sec.addr, sec.addr + sec.size
         while pc < stop:
             if arch == "arm64":
-                insn = arm64.decode(cpu.mem, pc)
-                if insn.op in ("blr", "br"):
-                    indirect_calls += 1
+                try:
+                    insn = arm64.decode(cpu.mem, pc)
+                    if insn.op in ("blr", "br"):
+                        indirect_calls += 1
+                except Exception:
+                    pass
                 pc += 4
             elif arch == "riscv64":
-                insn = riscv64.decode(cpu.mem, pc)
-                if insn.op == "jalr" and not (insn.rd == 0 and insn.rs1 == 1 and insn.imm == 0):
-                    indirect_calls += 1
-                pc += insn.length
+                try:
+                    insn = riscv64.decode(cpu.mem, pc)
+                    if insn.op == "jalr" and not (insn.rd == 0 and insn.rs1 == 1 and insn.imm == 0):
+                        indirect_calls += 1
+                    pc += insn.length
+                except Exception:
+                    pc += 2
             else:
-                if cpu.mem.read(pc, 4) == b"\xf3\x0f\x1e\xfa":
+                if pc + 4 <= stop and cpu.mem.read(pc, 4) == b"\xf3\x0f\x1e\xfa":
                     cet = True
-                insn = x86.decode(cpu.mem, pc)
-                if isinstance(insn.src, x86.Mem) and insn.src.seg == 0x64 and insn.src.disp == 0x28:
-                    canary = True
-                if insn.op in ("call", "jmp") and insn.target is None:
-                    indirect_calls += 1
-                pc += insn.length
+                    pc += 4
+                    continue
+                try:
+                    insn = x86.decode(cpu.mem, pc)
+                    if isinstance(insn.src, x86.Mem) and insn.src.seg == 0x64 and insn.src.disp == 0x28:
+                        canary = True
+                    if insn.op in ("call", "jmp") and insn.target is None:
+                        indirect_calls += 1
+                    pc += insn.length
+                except Exception:
+                    pc += 1
     except Exception:
         pass
 

@@ -7,9 +7,9 @@
 [![MCP Ready](https://img.shields.io/badge/MCP-stdio%20server-orange.svg)](#mcp-server接入-ai-agent)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
 
-[English](README.md) | **中文**
+[English](README.md) | **中文** | [5 分钟上手教程](docs/TUTORIAL.md) | [更新日志](CHANGELOG.md) | [安全策略](SECURITY.md)
 
-**面向真实 `x86-64`、`ARM64` 与 `RISC-V 64 (RV64IMC)` 二进制的可审计符号/混合执行、Micro-IR 反编译器、三架构形式化等价证明、自动验证式二进制补丁与 11 工具 MCP Server —— 纯 Python 从零构建。**
+**面向真实 `x86-64`、`ARM64` 与 `RISC-V 64 (RV64IMC)` 二进制的可审计符号/欠约束函数级/混合执行、Micro-IR 反编译器、三架构形式化等价证明、自动验证式二进制补丁、SARIF 2.1.0 审计与沙箱化 MCP Server —— 纯 Python 从零构建。**
 
 Sledge 集成了零依赖的全栈二进制分析能力（双架构加载器与解码器、统一 Micro-IR 提升器、写时拷贝分页内存、Shadow Heap 内存安全检测器、覆盖率引导 Fuzzer、Delta Debugging 输入最小化器、交互式 HTML 报告生成器、MCP Server、Tseitin 位爆破器与 CDCL SAT 求解器），并强制每条结论都通过**独立硬件与具体回放 Oracle 交叉验证**。
 
@@ -17,7 +17,8 @@ Sledge 集成了零依赖的全栈二进制分析能力（双架构加载器与�
 
 ## 核心亮点
 
-- **三架构统一栈（`x86-64` + 原生 `ARM64` + `RISC-V 64 / RV64IMC`）**：一套引擎透明加载、反汇编、提升 Micro-IR、反编译、污点追踪、修补并符号/混合执行三大主流 64 位架构（完整支持默认 `riscv64-linux-gnu-gcc` 生成的 16 位 RVC 压缩指令），支持 **x86-64 == ARM64 == RISC-V 64 三向跨架构形式化等价证明**，并在 CI 接入 Apple Silicon 真机与 `gcc-riscv64`（RV64IM + RV64GC/RVC）+ `qemu-riscv64` 交叉验证。
+- **欠约束函数级符号执行（`sledge run --func`）与循环界限（`--loop-bound`）**：无需从 `_start` 启动即可直接切入真实 `-O2` 动态链接二进制中的任意目标函数，自动在 `ShadowHeap` 上分配红区保护的符号缓冲区（`--buf-args`）并控制回边展开上限，已在 x86-64 与 ARM64 真实 `-O2` TLV/HTTP C 解析器上毫秒级检出并回放验证越界漏洞（`challenges/realworld/`）。
+- **三架构统一栈（`x86-64` + 原生 `ARM64` + `RISC-V 64 / RV64IMC`）**：一套引擎透明加载、反汇编、提升 Micro-IR、反编译、污点追踪、修补并执行三大主流 64 位架构（完整支持 16 位 RVC 压缩指令与三架构动态库 ABI 桩分发），支持 **x86-64 == ARM64 == RISC-V 64 三向跨架构形式化等价证明**，并在 CI 接入 Apple Silicon 真机与 `gcc-riscv64`（RV64IM + RV64GC/RVC）+ `qemu-riscv64` 交叉验证。
 - **验证式二进制修补引擎（`sledge patch`）**：跨三架构原生生成 `nop`（含 RVC 2 字节 `c.nop`）、`ret0`、`invert_branch` 或原始字节补丁，自动重放触发输入验证漏洞消除（严格拒绝引发崩溃的坏补丁）并可联动形式化等价校验。
 - **三引擎协同**：分叉式符号执行（`--engine sym`）、带完整路径约束的 Concolic 执行（`--engine concolic`），以及 Driller 风格的 **覆盖率引导 Fuzzing + 未探索前沿优先 Concolic 钻探混合引擎**（`--engine hybrid`）。
 - **覆盖真实二进制格式**：支持 64 位 Mach-O（`x86_64` 与 `arm64`）、静态 ELF64（`ET_EXEC`）以及 **PIE/动态链接 ELF64（`ET_DYN`）**（解析 `PT_GNU_STACK` / `PT_GNU_RELRO`、三架构 `.rela` 重定位与 GOT 桩拦截）。
@@ -28,8 +29,8 @@ Sledge 集成了零依赖的全栈二进制分析能力（双架构加载器与�
 - **可插拔求解器后端**：内置零依赖确定性 CDCL SAT 求解器（严格维护 `learnt[1]` 不变量的 2WL、陈旧 Watch 清理、有界 VSIDS 堆、1-UIP 冲突学习、LBD 子句回收、Luby 重启、增量 Assumptions 与弱引用 BV 池），同时支持无缝切换 **Z3 SMT 后端**（`--backend auto|cdcl|z3`）。
 - **三架构代数反编译器（`sledge decompile`）**：从 x86-64、ARM64 与 RISC-V 64 机器码自动恢复函数 CFG，通过 Micro-IR 化简并输出带符号名、字符串字面量、有/无符号比较算子及完整终结前寄存器赋值的伪 C 代码。
 - **跨架构形式化等价证明与补丁验证（`sledge equiv`）**：基于位向量 Miter 公式**数学证明**整程序（含符号退出码与可选 `--compare-stdout`）或**函数级（`--func`）**行为等价（支持 **x86-64 vs ARM64 vs RV64**！），或合成经过双方回放验证的差异/补丁反例。
-- **一键二进制安全审计（`sledge audit`）**：集成 `checksec`（`PIE`、基于 `PT_GNU_STACK` 的 `NX`、`RELRO`、`Canary`、`CET`）、高危函数扫描，并自动拉起混合引擎完成内存安全与控制流劫持验证 + 最小化输出。
-- **输入最小化、可视化工作台与 MCP Server**：内置 Delta Debugging + 逐字节角色归因（`sledge minimize`）、离线单文件交互式 HTML 工作台（`sledge report`：CFG + 字节热力图 + 伪 C 反编译 + Micro-IR + Checksec + 动态污点 + Shadow Heap）以及零依赖 JSON-RPC 2.0 **MCP Server**（`sledge mcp`，11 个工具）。
+- **一键二进制安全审计与 SARIF 2.1.0（`sledge audit --sarif`）**：容错式 `checksec`（`PIE`、基于 `PT_GNU_STACK` 的 `NX`、`RELRO`、`Canary`、`CET`）、高危函数扫描、自动验证式漏洞发现、CI 门禁退出码（`--fail-on-finding`）及带 CWE 映射的标准 SARIF 2.1.0 导出（直连 GitHub Code Scanning）。
+- **输入最小化、可视化工作台与沙箱化 MCP Server**：内置 Delta Debugging + 逐字节角色归因（`sledge minimize`）、离线单文件交互式 HTML 工作台（`sledge report`）以及带目录沙箱（`--root`）的零依赖 JSON-RPC 2.0 **MCP Server**（`sledge mcp`，11 个工具）。
 
 ---
 
@@ -129,7 +130,7 @@ $ python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --sym-m
     cost       : 1 states, 0 forks, 65 feasibility queries, 26 conflicts, backend=cdcl, 0.0321s
 ```
 
-### 6. 双架构反编译（`sledge decompile`）、跨架构形式化等价证明（`sledge equiv`）与一键审计（`sledge audit`）
+### 6. 三架构反编译（`sledge decompile`）、跨架构形式化等价证明（`sledge equiv`）与 SARIF 审计（`sledge audit`）
 
 ```console
 $ python3 -m sledge decompile targets/arm64/bin/license_arm64 --func win
@@ -170,20 +171,20 @@ $ python3 -m sledge audit targets/bin/stack_smash
 
 ```mermaid
 flowchart LR
-    BIN["Mach-O (x86-64 / ARM64)<br/>静态 & PIE/动态 ELF64"] --> L["加载器<br/>段 · 重定位 · GOT 桩绑定"]
-    L --> D["双架构解码器<br/>x86-64 (XMM/fs:) · ARM64 (AArch64)"]
-    D --> IR["Micro-IR 提升器<br/>lift_x86 · summarize_block"]
-    D --> C["具体 CPU 解释器<br/>位精确标志 · 边覆盖率 · CMP 反馈"]
-    D --> S["符号 / Concolic 引擎<br/>64 位位向量 · CoW 分页内存"]
-    C <--> H["混合引擎 (Driller)<br/>覆盖率 Fuzz <-> 定向 Concolic"]
+    BIN["Mach-O (x86-64 / ARM64)<br/>静态 & PIE/动态 ELF64 (x86-64 / ARM64 / RV64)"] --> L["加载器<br/>段 · 重定位 · GOT 桩 · 零拷贝 ImageBytes"]
+    L --> D["三架构解码器<br/>x86-64 (XMM/fs:) · ARM64 (rev/clz) · RISC-V 64 (RV64IMC)"]
+    D --> IR["Micro-IR 提升器<br/>lift_x86 · lift_arm64 · lift_riscv64 · summarize_block"]
+    D --> C["具体 CPU 解释器<br/>位精确标志 · 边覆盖率 · CMP 反馈 · 缓存 icache"]
+    D --> S["符号 / 函数级 / Concolic 引擎<br/>64 位位向量 · CoW 分页内存 · 循环界限"]
+    C <--> H["混合引擎 (Driller)<br/>覆盖率 Fuzz <-> 前沿优先 Concolic"]
     S <--> H
-    C --> M["Shadow Heap & Libc 模型<br/>OOB · UAF · Double-Free · Canary"]
+    C --> M["O(log N) Shadow Heap & 三架构 Libc 模型<br/>OOB · UAF · Double-Free · Canary · Assertion"]
     S --> M
-    S --> SB["SolverBackend<br/>自研 CDCL (2WL+LBD) | Z3"]
+    S --> SB["SolverBackend<br/>自研 CDCL (2WL+LBD) | Z3 (超时保护)"]
     SB -->|求解模型| I["候选输入"]
     I --> C
-    C -->|"回放验证通过"| P["最小化器 · HTML 战报 · MCP Server"]
-    C -. "差分测试 Oracle" .-> R["真机 CPU（Apple Silicon / Rosetta / Linux）"]
+    C -->|"回放验证通过"| P["最小化器 · SARIF 2.1.0 · HTML 战报 · 沙箱 MCP"]
+    C -. "差分测试 Oracle" .-> R["真机 CPU（Apple Silicon / Linux / QEMU RV64GC）"]
     D -. "指令边界 Oracle" .-> O["objdump / llvm-objdump"]
 ```
 
@@ -257,6 +258,8 @@ flowchart LR
 | `bomb_recursion` | **x86-64 & ARM64** | CMU Bomb Phase 4 递归二分 | `bfs` | `reach:win` | 49 状态 / 30–32 ms | **通过**（`FLAG{bomb_phase4_defused}`） |
 | `maze_ctf` | **x86-64 & ARM64** | 2D ASCII 迷宫路径求解 | `bfs` | `reach:win` | 889 状态 / 1.36–1.45 s | **通过**（`DDSSDDSS` → `FLAG{maze_escaped}`） |
 | `bomb_cipher` | **x86-64 & ARM64** | CMU Bomb Phase 5 查表替换 | `sym-mem` | `reach:win` | 127 状态 / 2.85–4.06 s | **通过**（`FLAG{bomb_phase5_defused}`） |
+| `tlv_parser` (`-O2`) | **x86-64 & ARM64** | 真实 `-O2` 二进制 TLV 协议帧解析器 | `--func` | `bug` (`parse_tlv_frame`) | 28–29 状态 / 21–24 ms | **通过**（`heap_oob_read`, CWE-125） |
+| `http_parser` (`-O2`) | **x86-64 & ARM64** | 真实 `-O2` HTTP/1.x 请求行解析器 | `--func` | `bug` (`parse_http_request_line`) | 29–39 状态 / 55 ms | **通过**（`heap_oob_read`, CWE-125） |
 | 真实 GCC PIE 套件 (6) | x86-64 PIE ELF | OOB / UAF / Double-Free / CWE-190 / Canary / `strcmp` | `sym` / `hybrid` | `bug` / `reach` | CI 真机 ASan 与 glibc 验证 | **通过**（`verify_asan_oracle.py`） |
 
 ---
@@ -270,20 +273,20 @@ pip install -e ".[z3]"       # 可选：启用 Z3 SMT 后端
 
 ```bash
 python3 -m sledge info     <binary>                                        # 架构、段信息、PIE、GOT 导入与符号表
-python3 -m sledge disasm   <binary> [--start SYM]                          # 反汇编 x86-64 或 ARM64 代码段
-python3 -m sledge ir       <binary> [--start SYM] --summary                # 提升 x86-64 或 ARM64 到 Micro-IR 并打印摘要
-python3 -m sledge taint    <binary> --input-hex <hex>                      # 零求解器逐字节动态污点追踪
-python3 -m sledge run      <binary> --goal reach:win --engine hybrid       # sym | concolic | hybrid (--backend cdcl|z3|auto --sym-mem)
-python3 -m sledge run      <pie.elf> --goal bug --engine hybrid            # Shadow Heap OOB/UAF/Double-Free/Canary 检测
-python3 -m sledge decompile <binary> [--func SYM]                          # 反编译 x86-64 或 ARM64 函数为伪 C 代码
-python3 -m sledge equiv    <bin_a> <bin_b> --input-size 32                 # 形式化等价证明 / 补丁差异反例合成
-python3 -m sledge audit    <binary>                                        # Checksec + 自动验证式安全审计
+python3 -m sledge disasm   <binary> [--start SYM]                          # 反汇编 x86-64 / ARM64 / RISC-V 64 代码段
+python3 -m sledge ir       <binary> [--start SYM] --summary                # 提升三架构到 Micro-IR 并打印代数摘要
+python3 -m sledge taint    <binary> --input-hex <hex>                      # 零求解器逐字节动态污点追踪（支持 LUT 传播）
+python3 -m sledge run      <binary> --goal reach:win --engine hybrid       # sym | concolic | hybrid (--backend cdcl|z3|auto --sym-mem --loop-bound)
+python3 -m sledge run      <bin> --func parse_tlv_frame --buf-args 0,1 --buf-size 16 --goal bug  # 欠约束函数级漏洞挖掘
+python3 -m sledge decompile <binary> [--func SYM]                          # 反编译三架构函数为伪 C 代码
+python3 -m sledge equiv    <bin_a> <bin_b> [--func SYM] [--compare-stdout] # 整程序 / 函数级形式化等价证明
+python3 -m sledge audit    <binary> [--sarif out.sarif] [--fail-on-finding]# Checksec + 验证式安全审计 + SARIF 2.1.0 导出
 python3 -m sledge patch    <binary> --out fixed --ret0 vuln --verify-goal bug --trigger-hex <hex>  # 验证式二进制修补
 python3 -m sledge minimize <binary> --goal hijack:win                      # Delta Debugging 最小化与字节归因
 python3 -m sledge report   <binary> --goal reach:win --out report.html     # 生成离线交互式 HTML 报告
 python3 -m sledge fuzz     <binary> --goal reach:win --guided              # 边覆盖率 + CMP 字典引导 Fuzzer
 python3 -m sledge diff     <binary> --trials 200                           # 与真机 CPU 随机差分测试
-python3 -m sledge mcp                                                      # 启动 stdio JSON-RPC 2.0 MCP Server
+python3 -m sledge mcp      [--root /allowed/workspace]                     # 启动带目录沙箱的 stdio JSON-RPC 2.0 MCP Server
 ```
 
 ---

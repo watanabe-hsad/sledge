@@ -206,6 +206,30 @@ def lift_insn(insn: arm64.Arm64Insn) -> list[Stmt]:
                    SetFlag("c", _c(0, 1)), SetFlag("v", _c(0, 1))]
                   if insn.set_flags else [])
         return fstmts + _w(insn.rd, res, w)
+    if op in ("rev16", "rev32", "rev"):
+        a = _r(insn.rn, w)
+        if op == "rev16":
+            chunks = [Concat(Extract(a, sh + 7, sh), Extract(a, sh + 15, sh + 8)) for sh in range(0, w, 16)]
+            res = chunks[0]
+            for ch in chunks[1:]:
+                res = Concat(ch, res)
+        elif op == "rev32":
+            chunks = []
+            for sh in range(0, w, 32):
+                bs = [Extract(a, sh + 8 * i + 7, sh + 8 * i) for i in range(4)]
+                wsw = bs[0]
+                for b_item in bs[1:]:
+                    wsw = Concat(wsw, b_item)
+                chunks.append(wsw)
+            res = chunks[0]
+            for ch in chunks[1:]:
+                res = Concat(ch, res)
+        else:
+            bs = [Extract(a, 8 * i + 7, 8 * i) for i in range(w // 8)]
+            res = bs[0]
+            for b_item in bs[1:]:
+                res = Concat(res, b_item)
+        return _w(insn.rd, res, w)
     if op in ("ubfm", "sbfm"):
         src = _r(insn.rn, w)
         immr, imms = insn.shift, insn.imm

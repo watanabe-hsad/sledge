@@ -26,8 +26,10 @@ from .mcp_server import serve_stdio
 from .minimize import minimize_input
 from .patch import patch_binary
 from .report import generate_html_report
+from .sarif import audit_to_sarif
 from .sym import SymbolicExecutor
 from .taint import trace_taint
+from .uc_sym import explore_function
 from .rop import synthesize_execve, describe
 from . import arm64, riscv64, x86
 
@@ -95,7 +97,19 @@ def run_native(image, path: str, data: bytes, timeout: float = 20.0):
 def cmd_run(args) -> int:
     image = load(args.binary)
     kind, addr = parse_goal(image, args.goal)
-    if args.engine == "hybrid":
+    if getattr(args, "target_func", None):
+        buf_args = tuple(int(x) for x in args.buf_args.split(",") if x.strip()) if args.buf_args else ()
+        res = explore_function(
+            image, args.target_func, goal=kind, extra_addr=addr,
+            nargs=args.nargs, buf_args=buf_args, buf_size=args.buf_size,
+            max_states=args.max_states, max_steps=args.max_steps,
+            loop_bound=args.loop_bound or 64,
+            strategy=getattr(args, "strategy", "bfs"),
+            backend=args.backend,
+            symbolic_memory=getattr(args, "sym_mem", False),
+            time_limit=args.time_limit,
+        )
+    elif args.engine == "hybrid":
         hyb = HybridEngine(image, input_size=args.input_size, seed=args.seed,
                            backend=args.backend, max_steps=args.max_steps,
                            time_limit=args.time_limit)
@@ -106,7 +120,8 @@ def cmd_run(args) -> int:
                               trace=args.trace, prune=not args.no_prune,
                               input_size=args.input_size, backend=args.backend,
                               symbolic_memory=getattr(args, "sym_mem", False),
-                              strategy=getattr(args, "strategy", "dfs"))
+                              strategy=getattr(args, "strategy", "dfs"),
+                              loop_bound=getattr(args, "loop_bound", 0))
         if args.engine == "concolic":
             res = ex.explore_concolic(kind, addr, input_size=args.input_size,
                                       max_paths=args.max_paths)
@@ -302,14 +317,20 @@ def cmd_audit(args) -> int:
     image = load(args.binary)
     res = audit_binary(image, input_size=args.input_size,
                        time_limit=args.time_limit, backend=args.backend)
+    if getattr(args, "sarif", None):
+        sarif_doc = audit_to_sarif(res)
+        with open(args.sarif, "w", encoding="utf-8") as fh:
+            json.dump(sarif_doc, fh, indent=2)
+    fail_rc = 1 if (getattr(args, "fail_on_finding", False) and res.get("findings")) else 0
     if args.json:
         print(json.dumps(res, indent=2))
-        return 0
+        return fail_rc
     cs = res["checksec"]
     print(f"[=] Sledge Security Audit: {res['binary']}")
     print(f"    arch/abi   : {cs['arch']} ({cs['abi']})  dynamic={'yes' if cs['dynamic'] else 'no'}")
     print(f"    hardening  : PIE={'on' if cs['pie'] else 'OFF'}  "
           f"NX={'on' if cs['nx'] else 'OFF'}  "
+          f"RELRO={'on' if cs.get('relro') else 'off'}  "
           f"Canary={'on' if cs['canary'] else 'OFF'}  "
           f"CET={'on' if cs['cet_ibt'] else 'off'}")
     print(f"    surface    : {cs['indirect_calls']} indirect calls, "
@@ -317,6 +338,8 @@ def cmd_audit(args) -> int:
     for sink in cs["dangerous_sinks"]:
         print(f"      - {sink['symbol']}: {sink['reason']}")
     print(f"    verdict    : {res['verdict']} ({len(res['findings'])} verified findings, {res['elapsed']}s)")
+    if getattr(args, "sarif", None):
+        print(f"    sarif      : written to {args.sarif}")
     for idx, f in enumerate(res["findings"], 1):
         if f["class"] == "memory_safety":
             print(f"      [{idx}] MEMORY SAFETY ({f['kind']}): {f['detail']}")
@@ -324,7 +347,7 @@ def cmd_audit(args) -> int:
         else:
             print(f"      [{idx}] CONTROL-FLOW HIJACK: controlled input bytes {f['controlled_offsets']}")
             print(f"          verified_input: {f['input_hex']}")
-    return 0
+    return fail_rc
 
 
 def cmd_patch(args) -> int:
@@ -353,9 +376,12 @@ def cmd_patch(args) -> int:
         verify_goal=v_kind, verify_addr=v_addr, trigger_input=trig,
         run_equiv=args.check_equiv, equiv_input_size=args.input_size,
     )
+    patch_rc = 0
+    if "trigger_check" in res and not res["trigger_check"]["verified_fixed"]:
+        patch_rc = 1
     if args.json:
         print(json.dumps(res, indent=2))
-        return 0
+        return patch_rc
     print(f"[+] patched ({res['arch']}): {res['source']} -> {res['output']}")
     for p_item in res["patches"]:
         print(f"    {p_item['kind']:<14} @ {p_item['vaddr']} (file {p_item['fileoff']}): "
@@ -367,11 +393,11 @@ def cmd_patch(args) -> int:
     if "equiv" in res:
         eq = res["equiv"]
         print(f"    formal_equiv   : equivalent={eq['equivalent']} (proven={eq['proven']})")
-    return 0
+    return patch_rc
 
 
-def cmd_mcp(_args) -> int:
-    return serve_stdio()
+def cmd_mcp(args) -> int:
+    return serve_stdio(root_dir=getattr(args, "root", None))
 
 
 def cmd_ir(args) -> int:
@@ -550,7 +576,7 @@ def cmd_fuzz(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="sledge",
-        description="Binary analysis, symbolic/hybrid execution, and memory-safety verification for x86-64 binaries.",
+        description="Tri-architecture (x86-64, ARM64, RISC-V 64) symbolic/hybrid binary analysis, decompiler, formal verifier, and auditor.",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -575,6 +601,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="enable bounded ITE symbolic memory reads in fork mode")
     r.add_argument("--strategy", choices=("dfs", "bfs", "cov"), default="dfs",
                    help="path exploration strategy for fork engine (dfs | bfs | cov)")
+    r.add_argument("--loop-bound", type=int, default=0,
+                   help="max per-PC visits per state before pruning backedges (0=unlimited)")
+    r.add_argument("--func", dest="target_func",
+                   help="under-constrained function-level execution starting at SYM or HEX address")
+    r.add_argument("--nargs", type=int, default=2,
+                   help="number of symbolic arguments when using --func")
+    r.add_argument("--buf-args", default="0",
+                   help="comma-separated argument indices to back with symbolic ShadowHeap buffers (e.g. '0' or '0,1')")
+    r.add_argument("--buf-size", type=int, default=32,
+                   help="byte size of each symbolic buffer allocated for --buf-args")
     r.set_defaults(func=cmd_run)
 
     d = sub.add_parser("disasm", help="disassemble the text section")
@@ -673,6 +709,9 @@ def build_parser() -> argparse.ArgumentParser:
     au_p.add_argument("--input-size", type=int, default=64)
     au_p.add_argument("--time-limit", type=float, default=4.0)
     au_p.add_argument("--backend", choices=("cdcl", "z3", "auto"), default="cdcl")
+    au_p.add_argument("--sarif", help="write OASIS SARIF 2.1.0 report to this path (for GitHub Code Scanning)")
+    au_p.add_argument("--fail-on-finding", action="store_true",
+                      help="exit with code 1 if any verified vulnerability finding is detected (CI gate)")
     au_p.add_argument("--json", action="store_true")
     au_p.set_defaults(func=cmd_audit)
 
@@ -691,6 +730,7 @@ def build_parser() -> argparse.ArgumentParser:
     pt_p.set_defaults(func=cmd_patch)
 
     mcp_p = sub.add_parser("mcp", help="run JSON-RPC 2.0 MCP server over stdio")
+    mcp_p.add_argument("--root", help="optional workspace root directory to sandbox all file reads/writes")
     mcp_p.set_defaults(func=cmd_mcp)
     return p
 

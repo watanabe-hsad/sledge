@@ -40,7 +40,13 @@ class _Outcome:
 
 
 def _install_path_tracking(ex, arch: str, bv_paths: dict[int, tuple[bv.BV, ...]],
-                           bv_stdout: dict[int, list[bv.BV]] | None = None):
+                           bv_stdout: dict[int, list[bv.BV]] | None = None,
+                           state_ids: dict[int, int] | None = None):
+    # Assign monotonic unique integer IDs stored on each state's _equiv_id?
+    # States use __slots__, so keep strong references to every seen state in
+    # `_alive` to guarantee Python never reuses an id(st) during collection!
+    alive: list = []
+
     if bv_stdout is not None:
         def _stdout_hook(st, chunk: list[bv.BV]) -> None:
             buf = bv_stdout.get(id(st))
@@ -65,6 +71,7 @@ def _install_path_tracking(ex, arch: str, bv_paths: dict[int, tuple[bv.BV, ...]]
                     ch = st.clone()
                     ch.path = st.path + (t,)
                     ch.rip = taken if want else fall
+                    alive.append(ch)
                     bv_paths[id(ch)] = parent_bvs + (cbv,)
                     if bv_stdout is not None:
                         bv_stdout[id(ch)] = list(parent_out)
@@ -84,6 +91,7 @@ def _install_path_tracking(ex, arch: str, bv_paths: dict[int, tuple[bv.BV, ...]]
                     ch = st.clone()
                     ch.path = st.path + (t,)
                     ch.rip = taken if want else fall
+                    alive.append(ch)
                     bv_paths[id(ch)] = parent_bvs + (cbv,)
                     if bv_stdout is not None:
                         bv_stdout[id(ch)] = list(parent_out)
@@ -91,6 +99,7 @@ def _install_path_tracking(ex, arch: str, bv_paths: dict[int, tuple[bv.BV, ...]]
             ex.stats["forks"] += 1
             return out
         ex.fork = _tracked_fork
+    return alive
 
 
 def _collect_program_outcomes(image, input_size: int, max_states: int = 2000,
@@ -102,9 +111,10 @@ def _collect_program_outcomes(image, input_size: int, max_states: int = 2000,
                           input_size=input_size, backend=backend)
     bv_paths: dict[int, tuple[bv.BV, ...]] = {}
     bv_stdout: dict[int, list[bv.BV]] | None = {} if compare_stdout else None
-    _install_path_tracking(ex, arch, bv_paths, bv_stdout)
+    _alive = _install_path_tracking(ex, arch, bv_paths, bv_stdout)
 
     init = ex._initial_state()
+    _alive.append(init)
     bv_paths[id(init)] = ()
     if bv_stdout is not None:
         bv_stdout[id(init)] = []
@@ -301,9 +311,10 @@ def _collect_function_outcomes(image, addr: int, nargs: int, arg_width: int,
     ex = SymbolicExecutor(image, max_states=max_states, max_steps=max_steps,
                           input_size=0, backend=backend)
     bv_paths: dict[int, tuple[bv.BV, ...]] = {}
-    _install_path_tracking(ex, arch, bv_paths, None)
+    _alive = _install_path_tracking(ex, arch, bv_paths, None)
 
     init = ex._initial_state()
+    _alive.append(init)
     init.rip = addr
     reg_order = _ABI_ARG_REGS[arch]
     for k in range(min(nargs, len(reg_order))):

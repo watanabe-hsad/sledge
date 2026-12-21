@@ -22,7 +22,7 @@ from collections import defaultdict, deque
 from . import bv
 from .cpu import Memory, CPU, MASK64, TLS_BASE
 from .macho import MachO
-from .memory import CoWMemory
+from .memory import CoWMemory, ImageBytes
 from .models import MemorySafetyBug, STACK_CANARY, ShadowHeap, dispatch_symbolic
 from .solver import BuiltinCDCLBackend, SolverBackend, make_backend
 from . import x86
@@ -44,10 +44,11 @@ class Unsupported(Exception):
 
 class State:
     __slots__ = ("rip", "regs", "xmm", "flags", "mem", "heap", "path",
-                 "steps", "input_pos", "trace")
+                 "steps", "input_pos", "trace", "pc_hits")
 
     def __init__(self, rip, regs, flags, mem, path, steps=0, input_pos=0,
-                 trace=None, xmm=None, heap: ShadowHeap | None = None):
+                 trace=None, xmm=None, heap: ShadowHeap | None = None,
+                 pc_hits: dict[int, int] | None = None):
         self.rip = rip
         self.regs = regs
         self.xmm = xmm if xmm is not None else [bv.const(0, 128)] * 16
@@ -58,6 +59,7 @@ class State:
         self.steps = steps
         self.input_pos = input_pos
         self.trace = trace
+        self.pc_hits = pc_hits
 
     def clone(self):
         return State(
@@ -65,6 +67,7 @@ class State:
             self.path, self.steps, self.input_pos,
             list(self.trace) if self.trace is not None else None,
             list(self.xmm), self.heap.clone(),
+            dict(self.pc_hits) if self.pc_hits is not None else None,
         )
 
 
@@ -84,7 +87,7 @@ class SymbolicExecutor:
                  trace: bool = False, prune: bool = True, concolic: bool = False,
                  input_size: int = 64, backend: str = "cdcl",
                  symbolic_memory: bool = False, max_sym_addrs: int = 64,
-                 strategy: str = "dfs"):
+                 strategy: str = "dfs", loop_bound: int = 0):
         self.image = image
         self.max_states = max_states
         self.max_steps = max_steps
@@ -95,6 +98,7 @@ class SymbolicExecutor:
         self.symbolic_memory = symbolic_memory
         self.max_sym_addrs = max_sym_addrs
         self.strategy = strategy
+        self.loop_bound = loop_bound
         self.model = None
         self.branches: list[tuple[tuple, object]] = []
         self.branch_pcs: list[int] = []
@@ -107,23 +111,12 @@ class SymbolicExecutor:
             self.solver = None
             self.blaster = None
         self.input_nodes: dict[str, bv.BV] = {}
-        self.image_bytes: dict[int, int] = {}
-        self.image_mem = Memory()
-        for seg in image.segments:
-            if seg.filesize:
-                chunk = image.data[seg.fileoff:seg.fileoff + seg.filesize]
-                self.image_mem.write(seg.vmaddr, chunk)
-                for off, byte in enumerate(chunk):
-                    self.image_bytes[seg.vmaddr + off] = byte
+        self.image_bytes = ImageBytes(image)
         for slot_addr, target_val in getattr(image, "reloc_patches", {}).items():
-            raw = (target_val & MASK64).to_bytes(8, "little")
-            self.image_mem.write(slot_addr, raw)
-            for off, byte in enumerate(raw):
-                self.image_bytes[slot_addr + off] = byte
+            self.image_bytes.put_bytes(slot_addr, (target_val & MASK64).to_bytes(8, "little"))
         # Initialize TLS stack canary slot (fs:0x28)
-        canary_raw = STACK_CANARY.to_bytes(8, "little")
-        for off, byte in enumerate(canary_raw):
-            self.image_bytes[TLS_BASE + 0x28 + off] = byte
+        self.image_bytes.put_bytes(TLS_BASE + 0x28, STACK_CANARY.to_bytes(8, "little"))
+        self.image_mem = self.image_bytes
         self.extern_stubs: dict[int, str] = getattr(image, "extern_stubs", {})
         self.stats = {"states": 0, "forks": 0, "halts": 0, "crashes": 0,
                       "bugs": 0, "unsupported": 0, "feasibility_queries": 0, "paths": 0}
@@ -467,7 +460,8 @@ class SymbolicExecutor:
         regs = [_c(0)] * 16
         regs[4] = _c(0x7FF000000000)
         return State(self.image.entry, regs, flags, CoWMemory(), tuple(path),
-                     trace=[] if self.trace else None)
+                     trace=[] if self.trace else None,
+                     pc_hits={} if self.loop_bound > 0 else None)
 
     def explore_concolic(self, goal: str = "hijack", extra_addr: int | None = None,
                          input_size: int = 64, max_paths: int = 2000):
@@ -632,6 +626,13 @@ class SymbolicExecutor:
             if st.steps >= self.max_steps:
                 return ("limit", None)
             pc = st.rip
+            if self.loop_bound > 0:
+                if st.pc_hits is None:
+                    st.pc_hits = {}
+                cnt = st.pc_hits.get(pc, 0) + 1
+                if cnt > self.loop_bound:
+                    return ("limit", None)
+                st.pc_hits[pc] = cnt
             if goal == "reach" and extra_addr is not None and pc == extra_addr:
                 return ("goal", {"kind": "reach", "target": _c(pc), "lit": None,
                                  "input_pos": st.input_pos})

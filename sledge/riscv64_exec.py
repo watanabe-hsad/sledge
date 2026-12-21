@@ -13,8 +13,8 @@ from collections import defaultdict, deque
 
 from . import bv, riscv64
 from .cpu import MASK64, Memory, Result
-from .memory import CoWMemory
-from .models import MemorySafetyBug, ShadowHeap
+from .memory import CoWMemory, ImageBytes
+from .models import MemorySafetyBug, ShadowHeap, dispatch_concrete, dispatch_symbolic
 from .solver import BuiltinCDCLBackend, SolverBackend, make_backend
 
 
@@ -46,15 +46,20 @@ class Riscv64CPU:
 
     def __init__(self, image, stdin: bytes = b"", max_steps: int = 200_000,
                  stack_top: int = 0x7FF000000000, record: bool = False,
-                 track_cov: bool = False):
+                 track_cov: bool = False, base_mem: Memory | None = None,
+                 icache: dict | None = None):
         self.image = image
-        self.mem = Memory()
-        for seg in image.segments:
-            if seg.filesize:
-                self.mem.write(seg.vmaddr, image.data[seg.fileoff:seg.fileoff + seg.filesize])
-        for slot_addr, target_val in getattr(image, "reloc_patches", {}).items():
-            self.mem.write_int(slot_addr, 8, target_val)
+        if base_mem is not None:
+            self.mem = base_mem.clone()
+        else:
+            self.mem = Memory()
+            for seg in image.segments:
+                if seg.filesize:
+                    self.mem.write(seg.vmaddr, image.data[seg.fileoff:seg.fileoff + seg.filesize])
+            for slot_addr, target_val in getattr(image, "reloc_patches", {}).items():
+                self.mem.write_int(slot_addr, 8, target_val)
         self.heap = ShadowHeap()
+        self.extern_stubs: dict[int, str] = getattr(image, "extern_stubs", {})
         self.regs = [0] * 32            # x0(zero)..x31, sp = regs[2]
         self.regs[2] = stack_top
         self.flags = 0
@@ -71,7 +76,7 @@ class Riscv64CPU:
         self.edges: set[int] = set()
         self.cmp_log: list[tuple[int, int, int]] = []
         self._prev_pc = 0
-        self.icache: dict[int, riscv64.Rv64Insn] = {}
+        self.icache: dict[int, riscv64.Rv64Insn] = icache if icache is not None else {}
         self.abi = getattr(image, "abi", "linux")
         self.execve_args = None
         self.bug: MemorySafetyBug | None = None
@@ -122,6 +127,23 @@ class Riscv64CPU:
             if self.track_cov:
                 self.edges.add(((self._prev_pc >> 2) ^ pc) & 0xFFFF)
                 self._prev_pc = pc
+            if pc in self.extern_stubs:
+                if self.record:
+                    self.visited.append(pc)
+                try:
+                    stop = dispatch_concrete(self, self.extern_stubs[pc])
+                except MemorySafetyBug as bug:
+                    self.bug = bug
+                    return Result("bug", pc, self.steps, bytes(self.stdout),
+                                  cause=f"{bug.kind}: {bug.detail}")
+                except (TypeError, ValueError, KeyError) as exc:
+                    return Result("crash", pc, self.steps, bytes(self.stdout),
+                                  cause=f"unsupported: {exc}")
+                if stop is not None:
+                    return Result(stop, pc, self.steps, bytes(self.stdout),
+                                  exit_code=self.exit_code, cause=self.extern_stubs[pc])
+                self.steps += 1
+                continue
             if not self.image.is_executable(pc) or (pc & 1) != 0:
                 return Result("crash", pc, self.steps, bytes(self.stdout),
                               cause="pc outside executable text")
@@ -284,10 +306,11 @@ class Riscv64CPU:
 
 # ================================================== Riscv64SymbolicExecutor
 class _RvState:
-    __slots__ = ("rip", "regs", "mem", "heap", "path", "steps", "input_pos", "trace")
+    __slots__ = ("rip", "regs", "mem", "heap", "path", "steps", "input_pos", "trace", "pc_hits")
 
     def __init__(self, rip, regs, mem: CoWMemory, heap: ShadowHeap,
-                 path, steps=0, input_pos=0, trace=None):
+                 path, steps=0, input_pos=0, trace=None,
+                 pc_hits: dict[int, int] | None = None):
         self.rip = rip
         self.regs = regs
         self.mem = mem
@@ -296,24 +319,26 @@ class _RvState:
         self.steps = steps
         self.input_pos = input_pos
         self.trace = trace
+        self.pc_hits = pc_hits
 
     def clone(self) -> "_RvState":
         return _RvState(
             self.rip, list(self.regs), self.mem.clone(), self.heap.clone(),
             self.path, self.steps, self.input_pos,
             list(self.trace) if self.trace is not None else None,
+            dict(self.pc_hits) if self.pc_hits is not None else None,
         )
 
 
 class Riscv64SymbolicExecutor:
-    """Symbolic and concolic execution engine for RV64IM binaries."""
+    """Symbolic and concolic execution engine for RV64IMC binaries."""
 
     def __init__(self, image, max_states: int = 200_000,
                  max_steps: int = 200_000, time_limit: float | None = None,
                  trace: bool = False, prune: bool = True, concolic: bool = False,
                  input_size: int = 64, backend: str = "cdcl",
                  symbolic_memory: bool = False, max_sym_addrs: int = 64,
-                 strategy: str = "dfs"):
+                 strategy: str = "dfs", loop_bound: int = 0):
         self.image = image
         self.max_states = max_states
         self.max_steps = max_steps
@@ -324,6 +349,7 @@ class Riscv64SymbolicExecutor:
         self.symbolic_memory = symbolic_memory
         self.max_sym_addrs = max_sym_addrs
         self.strategy = strategy
+        self.loop_bound = loop_bound
         self.model = None
         self.branches: list[tuple[tuple, object]] = []
         self.branch_pcs: list[int] = []
@@ -336,14 +362,11 @@ class Riscv64SymbolicExecutor:
             self.solver = None
             self.blaster = None
         self.input_nodes: dict[str, bv.BV] = {}
-        self.image_bytes: dict[int, int] = {}
-        self.image_mem = Memory()
-        for seg in image.segments:
-            if seg.filesize:
-                chunk = image.data[seg.fileoff:seg.fileoff + seg.filesize]
-                self.image_mem.write(seg.vmaddr, chunk)
-                for off, byte in enumerate(chunk):
-                    self.image_bytes[seg.vmaddr + off] = byte
+        self.image_bytes = ImageBytes(image)
+        for slot_addr, target_val in getattr(image, "reloc_patches", {}).items():
+            self.image_bytes.put_bytes(slot_addr, (target_val & MASK64).to_bytes(8, "little"))
+        self.image_mem = self.image_bytes
+        self.extern_stubs: dict[int, str] = getattr(image, "extern_stubs", {})
         self.stats = {"states": 0, "forks": 0, "halts": 0, "crashes": 0,
                       "bugs": 0, "unsupported": 0, "feasibility_queries": 0, "paths": 0}
         self.icache: dict[int, riscv64.Rv64Insn] = {}
@@ -691,9 +714,34 @@ class Riscv64SymbolicExecutor:
             if st.steps >= self.max_steps:
                 return ("limit", None)
             pc = st.rip
+            if self.loop_bound > 0:
+                if st.pc_hits is None:
+                    st.pc_hits = {}
+                cnt = st.pc_hits.get(pc, 0) + 1
+                if cnt > self.loop_bound:
+                    return ("limit", None)
+                st.pc_hits[pc] = cnt
             if goal == "reach" and extra_addr is not None and pc == extra_addr:
                 return ("goal", {"kind": "reach", "target": _c(pc), "lit": None,
                                  "input_pos": st.input_pos})
+            if pc in self.extern_stubs:
+                if st.trace is not None:
+                    st.trace.append(pc)
+                st.steps += 1
+                try:
+                    stop = dispatch_symbolic(self, st, self.extern_stubs[pc], goal, extra_addr)
+                except MemorySafetyBug as bug:
+                    if goal == "bug":
+                        return ("goal", {"kind": "bug", "target": _c(pc), "lit": None,
+                                         "input_pos": st.input_pos,
+                                         "bug_kind": bug.kind, "bug_addr": bug.addr,
+                                         "bug_detail": bug.detail})
+                    return ("bug", {"pc": pc, "kind": bug.kind, "detail": bug.detail})
+                except (TypeError, ValueError, KeyError) as exc:
+                    return ("unsupported", {"pc": pc, "why": str(exc)})
+                if stop is not None:
+                    return stop
+                continue
             if not self.image.is_executable(pc) or (pc & 1) != 0:
                 return ("crash", {"pc": pc})
             if st.trace is not None:

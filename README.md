@@ -7,9 +7,9 @@
 [![MCP Ready](https://img.shields.io/badge/MCP-stdio%20server-orange.svg)](#mcp-server-for-ai-agents)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
 
-**English** | [中文](README.zh-CN.md)
+**English** | [中文](README.zh-CN.md) | [5-Minute Tutorial](docs/TUTORIAL.md) | [Changelog](CHANGELOG.md) | [Security](SECURITY.md)
 
-**Auditable tri-architecture (`x86-64` · `ARM64` · `RISC-V 64`) symbolic, concolic, and hybrid binary analysis, Micro-IR decompiler, formal equivalence verifier, binary patcher, and 11-tool MCP server — built from scratch in pure Python.**
+**Auditable tri-architecture (`x86-64` · `ARM64` · `RISC-V 64 / RV64IMC`) symbolic, under-constrained, and hybrid binary analysis, Micro-IR decompiler, formal equivalence verifier, binary patcher, SARIF 2.1.0 auditor, and sandboxed MCP server — built from scratch in pure Python.**
 
 Sledge pairs a compact, zero-dependency execution stack (Mach-O & static/PIE ELF64 loader, x86-64 & AArch64 decoders, unified Micro-IR lifter, Copy-on-Write paged memory, Shadow Heap memory-safety checker, coverage-guided fuzzer, Delta Debugging minimizer, interactive HTML reporter, MCP server, Tseitin bit-blaster, and CDCL SAT solver) with **independent hardware & concrete verification oracles** so no result is ever accepted without proof.
 
@@ -17,7 +17,8 @@ Sledge pairs a compact, zero-dependency execution stack (Mach-O & static/PIE ELF
 
 ## Highlights
 
-- **Tri-Architecture (`x86-64` + `ARM64` + `RISC-V 64 / RV64IMC`)**: transparently loads, disassembles, lifts to Micro-IR, decompiles, taints, patches, and symbolically/hybrid-explores x86-64, ARM64, and RISC-V 64 binaries (including 16-bit RVC compressed instructions from default `riscv64-linux-gnu-gcc`) — with **3-way cross-architecture formal equivalence proofs** (`x86-64 == ARM64 == RISC-V 64`) and native Apple Silicon + QEMU RISC-V CI verification.
+- **Under-Constrained Function-Level Execution (`sledge run --func`) & Loop Bounding (`--loop-bound`)**: jump straight into any function inside a real `-O2` dynamically linked binary (no `_start` needed) with automatic redzone-guarded `ShadowHeap` symbolic buffers (`--buf-args`), per-PC loop bounds, and concrete replay verification — proven on real `-O2` TLV & HTTP C parsers across x86-64 and ARM64 (`challenges/realworld/`).
+- **Tri-Architecture (`x86-64` + `ARM64` + `RISC-V 64 / RV64IMC`)**: transparently loads, disassembles, lifts to Micro-IR, decompiles, taints, patches, and executes x86-64, ARM64, and RISC-V 64 binaries (including 16-bit RVC compressed instructions and tri-arch dynamic ABI `extern_stubs` dispatch) — with **3-way cross-architecture formal equivalence proofs** (`x86-64 == ARM64 == RISC-V 64`) and native Apple Silicon + QEMU RV64GC CI verification.
 - **Verified Binary Patching Engine (`sledge patch`)**: applies architecture-native `nop`, `ret0`, `invert_branch`, or raw-byte patches across x86-64/ARM64/RISC-V 64 and automatically verifies vulnerability elimination (rejecting crashing patches) against the triggering input and formal equivalence checks.
 - **Three Exploration Engines**: fork-based symbolic execution (`--engine sym`), sound model-guided concolic execution (`--engine concolic`), and Driller-style **coverage-guided fuzzing + frontier-prioritized concolic drilling** (`--engine hybrid`).
 - **Real Binary Formats**: 64-bit Mach-O (`x86_64` & `arm64`), static ELF64 (`ET_EXEC`), and **PIE/dynamic ELF64 (`ET_DYN`)** with `PT_GNU_STACK`/`PT_GNU_RELRO` parsing, tri-arch `.rela` relocation, and synthetic PLT/GOT stub binding.
@@ -28,8 +29,8 @@ Sledge pairs a compact, zero-dependency execution stack (Mach-O & static/PIE ELF
 - **Pluggable Constraint Solver**: deterministic built-in CDCL SAT solver (2-watched-literals with `learnt[1]` invariant, stale-watch pruning, bounded VSIDS heap, 1-UIP, LBD clause reduction, Luby restarts, incremental assumptions, weak-ref BV hash-consing) plus an optional **Z3 SMT backend** (`--backend auto|cdcl|z3`).
 - **Tri-Architecture Algebraic Decompiler (`sledge decompile`)**: recovers intra-procedural CFGs and lifts x86-64, ARM64 & RISC-V 64 machine code via Micro-IR into readable C-like pseudocode with resolved symbols, string literals, signed/unsigned operators, and preserved pre-terminator register updates.
 - **Cross-Architecture Formal Equivalence & Patch Verification (`sledge equiv`)**: builds bit-vector Miter formulas to **mathematically prove** whole-program (exit code + symbolic exit code + optional `--compare-stdout`) or **function-level (`--func`)** equivalence across architectures (**x86-64 vs ARM64 vs RV64**), or synthesize a verified concrete divergence/patch witness.
-- **One-Command Security Auditor (`sledge audit`)**: built-in `checksec` (`PIE`, `NX` via `PT_GNU_STACK`, `RELRO`, `Canary`, `CET`), dangerous sink scan, and automatic verified memory-safety & control-flow-hijack discovery + minimization.
-- **Input Minimization, Visual Workbench & MCP Server**: built-in Delta Debugging + per-byte role attribution (`sledge minimize`), offline interactive HTML workbench (`sledge report`: CFG + byte heatmap + decompiled pseudocode + Micro-IR + checksec + taint + Shadow Heap), and a zero-dependency JSON-RPC 2.0 **MCP server** (`sledge mcp`, 11 tools).
+- **One-Command Security Auditor & SARIF 2.1.0 (`sledge audit --sarif`)**: fault-tolerant `checksec` (`PIE`, `NX` via `PT_GNU_STACK`, `RELRO`, `Canary`, `CET`), dangerous sink scan, automated verified memory-safety & hijack discovery, CI gate (`--fail-on-finding`), and CWE-mapped OASIS SARIF 2.1.0 export for GitHub Code Scanning.
+- **Input Minimization, Visual Workbench & Sandboxed MCP Server**: built-in Delta Debugging + per-byte role attribution (`sledge minimize`), offline interactive HTML workbench (`sledge report`), and a workspace-sandboxed JSON-RPC 2.0 **MCP server** (`sledge mcp --root`, 11 tools).
 
 ---
 
@@ -129,7 +130,7 @@ $ python3 -m sledge run targets/linux/bin/pointer_call --goal hijack:win --sym-m
     cost       : 1 states, 0 forks, 65 feasibility queries, 26 conflicts, backend=cdcl, 0.0321s
 ```
 
-### 6. Dual-Arch Algebraic Decompiler (`sledge decompile`), Cross-Arch Formal Equivalence (`sledge equiv`) & One-Command Audit (`sledge audit`)
+### 6. Tri-Arch Algebraic Decompiler (`sledge decompile`), Cross-Arch Formal Equivalence (`sledge equiv`) & SARIF Audit (`sledge audit`)
 
 ```console
 $ python3 -m sledge decompile targets/arm64/bin/license_arm64 --func win
@@ -170,20 +171,20 @@ $ python3 -m sledge audit targets/bin/stack_smash
 
 ```mermaid
 flowchart LR
-    BIN["Mach-O (x86-64 / ARM64)<br/>Static & PIE/Dynamic ELF64"] --> L["Loader<br/>Segments · Relocs · GOT Stubs"]
-    L --> D["Dual-Arch Decoders<br/>x86-64 (XMM/fs:) · ARM64 (AArch64)"]
-    D --> IR["Micro-IR Lifter<br/>lift_x86 · summarize_block"]
-    D --> C["Concrete CPU<br/>Bit-Exact Flags · Edge Cov · CMP Log"]
-    D --> S["Symbolic / Concolic Core<br/>64-bit BV · CoW Paged Memory"]
-    C <--> H["Hybrid Engine (Driller)<br/>Coverage Fuzzer <-> Concolic Drill"]
+    BIN["Mach-O (x86-64 / ARM64)<br/>Static & PIE/Dynamic ELF64 (x86-64 / ARM64 / RV64)"] --> L["Loader<br/>Segments · Relocs · GOT Stubs · Zero-Copy ImageBytes"]
+    L --> D["Tri-Arch Decoders<br/>x86-64 (XMM/fs:) · ARM64 (rev/clz) · RISC-V 64 (RV64IMC)"]
+    D --> IR["Micro-IR Lifters<br/>lift_x86 · lift_arm64 · lift_riscv64 · summarize_block"]
+    D --> C["Concrete CPU<br/>Bit-Exact Flags · Edge Cov · CMP Log · Cached icache"]
+    D --> S["Symbolic / Under-Constrained / Concolic Core<br/>64-bit BV · CoW Paged Memory · Loop Bound"]
+    C <--> H["Hybrid Engine (Driller)<br/>Coverage Fuzzer <-> Frontier Concolic Drill"]
     S <--> H
-    C --> M["Shadow Heap & Libc Models<br/>OOB · UAF · Double-Free · Canary"]
+    C --> M["O(log N) Shadow Heap & Tri-Arch Libc Models<br/>OOB · UAF · Double-Free · Canary · Assertion"]
     S --> M
-    S --> SB["SolverBackend<br/>Builtin CDCL (2WL+LBD) | Z3"]
+    S --> SB["SolverBackend<br/>Builtin CDCL (2WL+LBD) | Z3 (Timeout)"]
     SB -->|Model| I["Candidate Input"]
     I --> C
-    C -->|"Verified Replay"| P["Minimizer · HTML Report · MCP Server"]
-    C -. "Differential Oracle" .-> R["Real CPU (Apple Silicon / Rosetta / Linux)"]
+    C -->|"Verified Replay"| P["Minimizer · SARIF 2.1.0 · HTML Report · Sandboxed MCP"]
+    C -. "Differential Oracle" .-> R["Real CPU (Apple Silicon / Linux / QEMU RV64GC)"]
     D -. "Boundary Oracle" .-> O["objdump / llvm-objdump"]
 ```
 
@@ -194,7 +195,7 @@ flowchart LR
 ### Tri-Architecture Support (`sledge/x86.py`, `sledge/arm64.py`, `sledge/riscv64.py`)
 - **x86-64**: integer ALU, shifts/rotates, `mul`/`imul`/`div`/`idiv`, `bswap`, `bt`, `xchg`, `rep movs`/`stos`, `endbr64`, `-O2` XMM data movement/zeroing, and `fs:` TLS stack-canary slots.
 - **ARM64 (AArch64)**: fixed-width 32-bit decoder (`DecodeBitMasks`, `add/sub/and/orr/eor/madd/udiv/sdiv/ubfm/sbfm/csel`, `ldr/str/ldur/stur/ldp/stp`, `b/bl/b.cond/cbz/cbnz/tbz/tbnz/br/blr/ret`, `adr/adrp`, `svc #0x80` macOS & `svc #0` Linux syscalls).
-- **RISC-V 64 (RV64IM)**: full RV64I base integer ISA + RV64M multiply/divide extension (`lui/auipc/jal/jalr`, B-type branches, loads/stores, 64-bit & 32-bit `W`-variant ALU/M-ext ops, `ecall` Linux syscalls) with Micro-IR lifting, decompilation, taint, patching, and CI `gcc-riscv64-linux-gnu` + `qemu-riscv64` verification.
+- **RISC-V 64 (RV64IMC)**: full RV64I base integer ISA + RV64M multiply/divide + 16-bit RVC compressed instructions (`c.addi/c.li/c.mv/c.add/c.beqz/c.sdsp/c.ldsp/c.jr/...`), Micro-IR lifting, decompilation, taint, patching, and CI `gcc-riscv64-linux-gnu` (RV64IM + default RV64GC) + `qemu-riscv64` verification.
 
 ### Pluggable Solver Backends (`sledge/sat.py`, `sledge/bitblast.py`, `sledge/solver.py`)
 - **Built-in CDCL (`--backend cdcl`, default)**: zero dependencies; 2-watched-literal propagation preserving the highest-level `learnt[1]` invariant, 1-UIP conflict analysis, LBD clause reduction, VSIDS + phase saving, Luby restarts, and incremental assumptions.
@@ -227,11 +228,11 @@ Exposed tools (11): `sledge_info`, `sledge_disasm`, `sledge_ir`, `sledge_decompi
 
 | Oracle | Scope | Verification |
 |---|---|---|
-| 1. `objdump` / `llvm-objdump` | Every instruction boundary across x86-64 & ARM64 targets | 100% exact match |
-| 2. Real Hardware CPU | Apple Silicon ARM64 (`sledge diff`), Rosetta x86-64, native Linux x86-64 | 100% exact match |
-| 3. Concrete Replay | Every finding from `sym`, `concolic`, `hybrid`, `rop`, `minimize` | Mandatory `verified=yes` |
-| 4. Real GCC PIE + ASan / Canary / glibc | 6 uninstrumented `gcc -fPIE -pie` binaries (`targets/linux/pie/`) in CI | Matches real ASan (`heap-buffer-overflow`, `heap-use-after-free`, `double-free`, CWE-190 wrap), real `-fstack-protector-strong` `SIGABRT`, and real glibc `strcmp` vault |
-| 5. Micro-IR vs CPU Differential | `ir.exec_ir_concrete()` vs `CPU` & `Arm64CPU` (`tests/test_ir_diff.py`) | Bit-exact GPRs, flags & PC across x86-64 & ARM64 |
+| 1. `objdump` / `llvm-objdump` | Every instruction boundary across x86-64, ARM64 & RV64 targets | 100% exact match |
+| 2. Real Hardware / QEMU CPU | Apple Silicon ARM64 (`sledge diff`), native Linux x86-64, QEMU RV64GC | 100% exact match |
+| 3. Concrete Replay | Every finding from `sym`, `--func`, `concolic`, `hybrid`, `rop`, `minimize` | Mandatory `verified=yes` |
+| 4. Real GCC PIE + ASan / Canary / glibc | 6 uninstrumented `gcc -fPIE -pie` binaries (`targets/linux/pie/`) + `-O2` parsers in CI | Matches real ASan (`heap-buffer-overflow`, `heap-use-after-free`, `double-free`, CWE-190 wrap), real `-fstack-protector-strong` `SIGABRT`, and real glibc `strcmp` |
+| 5. Micro-IR vs CPU Differential | `ir.exec_ir_concrete()` vs `CPU`, `Arm64CPU` & `Riscv64CPU` (`tests/test_ir_diff.py`, `test_v4.py`) | Bit-exact GPRs, flags, memory & PC across all 3 architectures |
 
 ---
 
@@ -257,6 +258,8 @@ Exposed tools (11): `sledge_info`, `sledge_disasm`, `sledge_ir`, `sledge_decompi
 | `bomb_recursion` | **x86-64 & ARM64** | CMU Bomb Phase 4 recursion | `bfs` | `reach:win` | 49 states / 30–32 ms | **yes** (`FLAG{bomb_phase4_defused}`) |
 | `maze_ctf` | **x86-64 & ARM64** | 2D ASCII Maze pathfinding | `bfs` | `reach:win` | 889 states / 1.36–1.45 s | **yes** (`DDSSDDSS` → `FLAG{maze_escaped}`) |
 | `bomb_cipher` | **x86-64 & ARM64** | CMU Bomb Phase 5 LUT cipher | `sym-mem` | `reach:win` | 127 states / 2.85–4.06 s | **yes** (`FLAG{bomb_phase5_defused}`) |
+| `tlv_parser` (`-O2`) | **x86-64 & ARM64** | Real `-O2` binary TLV protocol parser | `--func` | `bug` (`parse_tlv_frame`) | 28–29 states / 21–24 ms | **yes** (`heap_oob_read`, CWE-125) |
+| `http_parser` (`-O2`) | **x86-64 & ARM64** | Real `-O2` HTTP/1.x request-line parser | `--func` | `bug` (`parse_http_request_line`) | 29–39 states / 55 ms | **yes** (`heap_oob_read`, CWE-125) |
 | Real GCC PIE suite (6) | x86-64 PIE ELF | OOB / UAF / Double-Free / CWE-190 / Canary / `strcmp` | `sym` / `hybrid` | `bug` / `reach` | CI verified vs ASan & native glibc | **yes** (`verify_asan_oracle.py`) |
 
 ---
@@ -270,20 +273,20 @@ pip install -e ".[z3]"       # Optional Z3 SMT backend
 
 ```bash
 python3 -m sledge info     <binary>                                        # Arch, segments, PIE, GOT imports, symbols
-python3 -m sledge disasm   <binary> [--start SYM]                          # Disassemble x86-64 or ARM64
-python3 -m sledge ir       <binary> [--start SYM] --summary                # Lift x86-64 or ARM64 to Micro-IR + summary
-python3 -m sledge taint    <binary> --input-hex <hex>                      # Zero-solver byte-level taint analysis
-python3 -m sledge run      <binary> --goal reach:win --engine hybrid       # sym | concolic | hybrid (--backend cdcl|z3|auto --sym-mem)
-python3 -m sledge run      <pie.elf> --goal bug --engine hybrid            # Shadow Heap OOB/UAF/double-free/canary
-python3 -m sledge decompile <binary> [--func SYM]                          # Decompile x86-64 or ARM64 to C-like pseudocode
-python3 -m sledge equiv    <bin_a> <bin_b> --input-size 32                 # Formal equivalence proof / patch witness
-python3 -m sledge audit    <binary>                                        # Checksec + automated verified vulnerability audit
+python3 -m sledge disasm   <binary> [--start SYM]                          # Disassemble x86-64, ARM64, or RISC-V 64
+python3 -m sledge ir       <binary> [--start SYM] --summary                # Lift x86-64 / ARM64 / RV64 to Micro-IR + summary
+python3 -m sledge taint    <binary> --input-hex <hex>                      # Zero-solver byte-level taint analysis (with LUT propagation)
+python3 -m sledge run      <binary> --goal reach:win --engine hybrid       # sym | concolic | hybrid (--backend cdcl|z3|auto --sym-mem --loop-bound)
+python3 -m sledge run      <bin> --func parse_tlv_frame --buf-args 0,1 --buf-size 16 --goal bug  # Under-constrained function analysis
+python3 -m sledge decompile <binary> [--func SYM]                          # Decompile x86-64, ARM64, or RV64 to C-like pseudocode
+python3 -m sledge equiv    <bin_a> <bin_b> [--func SYM] [--compare-stdout] # Formal whole-program / function equivalence proof
+python3 -m sledge audit    <binary> [--sarif out.sarif] [--fail-on-finding]# Checksec + verified vulnerability audit + SARIF 2.1.0
 python3 -m sledge patch    <binary> --out fixed --ret0 vuln --verify-goal bug --trigger-hex <hex>  # Verified binary patcher
 python3 -m sledge minimize <binary> --goal hijack:win                      # Delta Debugging + per-byte attribution
 python3 -m sledge report   <binary> --goal reach:win --out report.html     # Self-contained interactive HTML report
 python3 -m sledge fuzz     <binary> --goal reach:win --guided              # Edge-coverage + CMP-dictionary fuzzer
 python3 -m sledge diff     <binary> --trials 200                           # Differential oracle vs native CPU
-python3 -m sledge mcp                                                      # Start stdio JSON-RPC 2.0 MCP server
+python3 -m sledge mcp      [--root /allowed/workspace]                     # Start sandboxed stdio JSON-RPC 2.0 MCP server
 ```
 
 ---

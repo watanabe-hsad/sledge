@@ -59,6 +59,10 @@ class CoverageFuzzer:
         self.corpus: list[bytes] = []
         self.dictionary: list[bytes] = []
         self._dict_set: set[bytes] = set()
+        # Cache base image memory & decoded instruction cache across fuzz runs
+        _proto = CPU(image)
+        self._base_mem = _proto.mem
+        self._icache = _proto.icache
         self.execs = 0
         self.crashes = 0
         self.bugs = 0
@@ -128,7 +132,8 @@ class CoverageFuzzer:
     def evaluate(self, data: bytes, goal: str, extra_addr: int | None):
         self.execs += 1
         cpu = CPU(self.image, data, max_steps=self.max_steps,
-                  record=True, track_cov=True)
+                  record=True, track_cov=True,
+                  base_mem=self._base_mem, icache=self._icache)
         res = cpu.run()
         if res.status == "crash":
             self.crashes += 1

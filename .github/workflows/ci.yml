@@ -86,6 +86,15 @@ jobs:
         run: python3 -m sledge rop targets/linux/bin/rop_only --native
       - name: demo (HTML visual report)
         run: python3 -m sledge report targets/bin/license --goal reach:win --engine hybrid --input-size 16 --out /tmp/sledge_report.html
+      - name: Z3 backend & SARIF 2.1.0 + real-world -O2 C parsers verification
+        run: |
+          pip install -q "z3-solver>=4.12"
+          sh challenges/realworld/build.sh
+          python3 -m unittest tests.test_v6_industrial -v
+          python3 -m sledge run challenges/realworld/bin/linux/tlv_parser --func parse_tlv_frame --nargs 2 --buf-args 0,1 --buf-size 16 --goal bug --strategy dfs --backend z3
+          python3 -m sledge run challenges/realworld/bin/linux/http_parser --func parse_http_request_line --nargs 2 --buf-args 0,1 --buf-size 16 --goal bug --strategy dfs --loop-bound 64
+          python3 -m sledge audit targets/bin/stack_smash --sarif /tmp/audit.sarif
+          python3 -c "import json; d = json.load(open('/tmp/audit.sarif')); assert d['version'] == '2.1.0' and len(d['runs'][0]['results']) >= 1, d; print('[+] SARIF 2.1.0 OK:', len(d['runs'][0]['results']), 'results')"
       - name: benchmark corpus
         run: python3 bench/run.py
       - name: rebuild ELF targets from source (reproducibility)
@@ -100,6 +109,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: native ARM64 & core tests
-        run: python3 -m unittest tests.test_v5_hardening tests.test_v4 tests.test_ctf_corpus tests.test_v3 tests.test_arm64 tests.test_ir_diff tests.test_taint_symmem tests.test_tools tests.test_sat_hard tests.test_ir tests.test_dynamic_heap tests.test_hybrid tests.test_bv tests.test_macho -v
+        run: python3 -m unittest tests.test_v6_industrial tests.test_v5_hardening tests.test_v4 tests.test_ctf_corpus tests.test_v3 tests.test_arm64 tests.test_ir_diff tests.test_taint_symmem tests.test_tools tests.test_sat_hard tests.test_ir tests.test_dynamic_heap tests.test_hybrid tests.test_bv tests.test_macho -v
       - name: native Apple Silicon differential test
         run: python3 -m sledge diff targets/arm64/bin/license_arm64 --trials 30

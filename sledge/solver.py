@@ -85,10 +85,12 @@ class Z3Backend(SolverBackend):
 
     name = "z3"
 
-    def __init__(self):
+    def __init__(self, timeout_ms: int = 10_000):
         import z3  # type: ignore
         self._z3 = z3
         self._solver = z3.Solver()
+        if timeout_ms > 0:
+            self._solver.set("timeout", int(timeout_ms))
         self._cache: dict[bv.BV, object] = {}
         self._vars: dict[str, tuple[object, int]] = {}
         self._last_model = None
@@ -214,14 +216,14 @@ def z3_available() -> bool:
         return False
 
 
-def make_backend(kind: str = "cdcl") -> SolverBackend:
+def make_backend(kind: str = "cdcl", timeout_ms: int = 10_000) -> SolverBackend:
     """Create a solver backend ('cdcl', 'z3', or 'auto')."""
     if kind == "cdcl":
         return BuiltinCDCLBackend()
     if kind == "z3":
         if not z3_available():
             raise RuntimeError("z3 backend requested but z3-solver is not installed")
-        return Z3Backend()
+        return Z3Backend(timeout_ms=timeout_ms)
     if kind == "auto":
-        return Z3Backend() if z3_available() else BuiltinCDCLBackend()
+        return Z3Backend(timeout_ms=timeout_ms) if z3_available() else BuiltinCDCLBackend()
     raise ValueError(f"unknown solver backend: {kind!r}")
