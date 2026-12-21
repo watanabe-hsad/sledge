@@ -146,10 +146,12 @@ def explore_function(
             ex.stats["halts"] += 1
         elif kind == "crash":
             ex.stats["crashes"] += 1
+            ex.stats["last_crash"] = payload
         elif kind == "bug":
             ex.stats["bugs"] += 1
         elif kind == "unsupported":
             ex.stats["unsupported"] += 1
+            ex.stats["last_unsupported"] = payload
 
     return {"found": False, "reason": "exhausted", "func": hex(func_addr), "stats": ex._stats(t0)}
 

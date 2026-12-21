@@ -255,11 +255,10 @@ def decode(mem, addr: int) -> Insn:
         regf = (modrm >> 3) & 7
         rmf = modrm & 7
         reg = regf | (R << 3)
-        regsz = force_reg_size if force_reg_size is not None else sz
         if mod == 3:
             idx = rmf | (B << 3)
             high8 = (sz == 1 and not rex and 4 <= idx <= 7)
-            return reg, Reg(idx, regsz, high8)
+            return reg, Reg(idx, sz, high8)
         base = None
         index = None
         scale = 1
@@ -553,6 +552,9 @@ def decode(mem, addr: int) -> Insn:
             if b3 in (0xFA, 0xFB):        # endbr64 / endbr32 (CET landing pad)
                 return finish("nop")
             raise DecodeError(addr, r.raw(), f"unsupported F3 0F 1E {b3:02x}")
+        if op2 == 0x18:                   # prefetch* (architectural NOP)
+            _reg, rm = modrm(1)
+            return finish("nop", dst=rm, isize=1)
         if op2 == 0x1F:
             _reg, rm = modrm(size)
             return finish("nop", dst=rm, isize=size)
