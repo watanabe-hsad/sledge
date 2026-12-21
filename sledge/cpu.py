@@ -84,9 +84,13 @@ class Result:
 
 class CPU:
     def __new__(cls, image, *args, **kwargs):
-        if cls is CPU and getattr(image, "arch", "x86_64") == "arm64":
+        arch = getattr(image, "arch", "x86_64")
+        if cls is CPU and arch == "arm64":
             from .arm64_exec import Arm64CPU
             return Arm64CPU(image, *args, **kwargs)
+        if cls is CPU and arch == "riscv64":
+            from .riscv64_exec import Riscv64CPU
+            return Riscv64CPU(image, *args, **kwargs)
         return super().__new__(cls)
 
     def __init__(self, image: MachO, stdin: bytes = b"", max_steps: int = 200_000,

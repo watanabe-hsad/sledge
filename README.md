@@ -2,14 +2,14 @@
 
 [![tests](https://github.com/watanabe-hsad/sledge/actions/workflows/ci.yml/badge.svg)](https://github.com/watanabe-hsad/sledge/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Arch: x86-64 & ARM64](https://img.shields.io/badge/arch-x86--64%20%7C%20ARM64-purple.svg)](#dual-architecture-support)
+[![Arch: x86-64 · ARM64 · RISC-V 64](https://img.shields.io/badge/arch-x86--64%20%7C%20ARM64%20%7C%20RISC--V%2064-purple.svg)](#tri-architecture-support)
 [![Zero Required Dependencies](https://img.shields.io/badge/dependencies-zero%20required-brightgreen.svg)](#pluggable-solver-backends)
 [![MCP Ready](https://img.shields.io/badge/MCP-stdio%20server-orange.svg)](#mcp-server-for-ai-agents)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
 
 **English** | [中文](README.zh-CN.md)
 
-**Auditable dual-architecture (`x86-64` & `ARM64`) symbolic, concolic, and hybrid binary analysis for real Mach-O and ELF binaries (static & PIE/dynamic) — built from scratch in pure Python.**
+**Auditable tri-architecture (`x86-64` · `ARM64` · `RISC-V 64`) symbolic, concolic, and hybrid binary analysis, Micro-IR decompiler, formal equivalence verifier, binary patcher, and 11-tool MCP server — built from scratch in pure Python.**
 
 Sledge pairs a compact, zero-dependency execution stack (Mach-O & static/PIE ELF64 loader, x86-64 & AArch64 decoders, unified Micro-IR lifter, Copy-on-Write paged memory, Shadow Heap memory-safety checker, coverage-guided fuzzer, Delta Debugging minimizer, interactive HTML reporter, MCP server, Tseitin bit-blaster, and CDCL SAT solver) with **independent hardware & concrete verification oracles** so no result is ever accepted without proof.
 
@@ -17,7 +17,8 @@ Sledge pairs a compact, zero-dependency execution stack (Mach-O & static/PIE ELF
 
 ## Highlights
 
-- **Dual-Architecture (`x86-64` + Native `ARM64` / AArch64)**: transparently loads, disassembles, simulates, and symbolically/hybrid-explores both x86-64 and ARM64 binaries — including native Apple Silicon differential verification with zero emulation overhead.
+- **Tri-Architecture (`x86-64` + `ARM64` + `RISC-V 64 / RV64IM`)**: transparently loads, disassembles, lifts to Micro-IR, decompiles, taints, patches, and symbolically/hybrid-explores x86-64, ARM64, and RISC-V 64 binaries — including **3-way cross-architecture formal equivalence proofs** (`x86-64 == ARM64 == RISC-V 64`) and native Apple Silicon + QEMU RISC-V CI verification.
+- **Verified Binary Patching Engine (`sledge patch`)**: applies architecture-native `nop`, `ret0`, `invert_branch`, or raw-byte patches across x86-64/ARM64/RISC-V 64 and automatically verifies vulnerability elimination against the triggering input and formal equivalence checks.
 - **Three Exploration Engines**: fork-based symbolic execution (`--engine sym`), sound model-guided concolic execution (`--engine concolic`), and Driller-style **coverage-guided fuzzing + targeted concolic drilling** (`--engine hybrid`).
 - **Real Binary Formats**: 64-bit Mach-O (`x86_64` & `arm64`), static ELF64 (`ET_EXEC`), and **PIE/dynamic ELF64 (`ET_DYN`)** with `.dynsym`/`.rela.plt` relocation and synthetic PLT/GOT stub binding.
 - **Shadow Heap & Libc Semantic Models**: models `malloc`/`calloc`/`realloc`/`free`, string/memory routines, and TLS `fs:0x28` stack canaries to catch real **heap OOB, UAF, double-free, and stack-canary corruption** (`--goal bug`).
@@ -28,7 +29,7 @@ Sledge pairs a compact, zero-dependency execution stack (Mach-O & static/PIE ELF
 - **Dual-Architecture Algebraic Decompiler (`sledge decompile`)**: recovers intra-procedural CFGs and lifts x86-64 & ARM64 machine code via Micro-IR into readable C-like pseudocode with resolved symbols, string literals, and folded algebraic expressions.
 - **Cross-Architecture Formal Equivalence & Patch Verification (`sledge equiv`)**: builds bit-vector Miter formulas to **mathematically prove** two binaries equivalent (including **x86-64 vs ARM64**!) or synthesize a verified concrete divergence/patch witness.
 - **One-Command Security Auditor (`sledge audit`)**: built-in `checksec` (`PIE`, `NX`, `Canary`, `CET`), dangerous sink scan, and automatic verified memory-safety & control-flow-hijack discovery + minimization.
-- **Input Minimization, Visual Reports & MCP Server**: built-in Delta Debugging + per-byte role attribution (`sledge minimize`), offline interactive HTML CFG & byte-heatmap reports (`sledge report`), and a zero-dependency JSON-RPC 2.0 **MCP server** (`sledge mcp`, 10 tools).
+- **Input Minimization, Visual Workbench & MCP Server**: built-in Delta Debugging + per-byte role attribution (`sledge minimize`), offline interactive HTML workbench (`sledge report`: CFG + byte heatmap + decompiled pseudocode + Micro-IR + checksec + taint + Shadow Heap), and a zero-dependency JSON-RPC 2.0 **MCP server** (`sledge mcp`, 11 tools).
 
 ---
 
@@ -145,6 +146,16 @@ $ python3 -m sledge equiv targets/bin/license targets/arm64/bin/license_arm64 --
 [+] PROVEN EQUIVALENT: targets/bin/license (x86_64) == targets/arm64/bin/license_arm64 (arm64)
     cost       : 2 x 2 paths, 2 miter queries, backend=cdcl, 0.0151s
 
+$ python3 -m sledge equiv targets/bin/license targets/riscv64/bin/license_rv64 --input-size 8
+[+] PROVEN EQUIVALENT: targets/bin/license (x86_64) == targets/riscv64/bin/license_rv64 (riscv64)
+    cost       : 2 x 2 paths, 2 miter queries, backend=cdcl, 0.0135s
+
+$ python3 -m sledge patch targets/bin/stack_smash --out /tmp/fixed --ret0 copy \
+    --verify-goal hijack:win --trigger-hex 3f000000000000000000000000000000000000000000000000d002000001000000
+[+] patched (x86_64): targets/bin/stack_smash -> /tmp/fixed
+    ret0           @ 0x1000003d0 (file 0x3d0): 554889 -> 31c0c3
+    trigger_check  : orig=exit -> patched=exit (verified_fixed=YES)
+
 $ python3 -m sledge audit targets/bin/stack_smash
 [=] Sledge Security Audit: targets/bin/stack_smash
     arch/abi   : x86_64 (macho)  dynamic=no
@@ -180,9 +191,10 @@ flowchart LR
 
 ## Core Subsystems
 
-### Dual-Architecture Support (`sledge/x86.py`, `sledge/arm64.py`, `sledge/arm64_exec.py`)
-- **x86-64**: covers integer ALU, shifts/rotates, `mul`/`div`/`idiv`, `bswap`, `bt`, `xchg`, `rep movsb`/`stosb`, `endbr64`, `-O2` XMM data movement/zeroing (`movups`/`movaps`/`movdqu`/`pxor`), and `fs:` TLS stack-canary slots.
-- **ARM64 (AArch64)**: fixed-width 32-bit decoder (`DecodeBitMasks`, `add/sub/and/orr/eor/madd/udiv/sdiv/ubfm/sbfm/csel`, `ldr/str/ldur/stur/ldp/stp`, `b/bl/b.cond/cbz/cbnz/tbz/tbnz/br/blr/ret`, `adr/adrp`, `svc #0x80` macOS & `svc #0` Linux syscalls) with transparent dispatch inside `CPU(image)` and `SymbolicExecutor(image)`.
+### Tri-Architecture Support (`sledge/x86.py`, `sledge/arm64.py`, `sledge/riscv64.py`)
+- **x86-64**: integer ALU, shifts/rotates, `mul`/`imul`/`div`/`idiv`, `bswap`, `bt`, `xchg`, `rep movs`/`stos`, `endbr64`, `-O2` XMM data movement/zeroing, and `fs:` TLS stack-canary slots.
+- **ARM64 (AArch64)**: fixed-width 32-bit decoder (`DecodeBitMasks`, `add/sub/and/orr/eor/madd/udiv/sdiv/ubfm/sbfm/csel`, `ldr/str/ldur/stur/ldp/stp`, `b/bl/b.cond/cbz/cbnz/tbz/tbnz/br/blr/ret`, `adr/adrp`, `svc #0x80` macOS & `svc #0` Linux syscalls).
+- **RISC-V 64 (RV64IM)**: full RV64I base integer ISA + RV64M multiply/divide extension (`lui/auipc/jal/jalr`, B-type branches, loads/stores, 64-bit & 32-bit `W`-variant ALU/M-ext ops, `ecall` Linux syscalls) with Micro-IR lifting, decompilation, taint, patching, and CI `gcc-riscv64-linux-gnu` + `qemu-riscv64` verification.
 
 ### Pluggable Solver Backends (`sledge/sat.py`, `sledge/bitblast.py`, `sledge/solver.py`)
 - **Built-in CDCL (`--backend cdcl`, default)**: zero dependencies; 2-watched-literal propagation preserving the highest-level `learnt[1]` invariant, 1-UIP conflict analysis, LBD clause reduction, VSIDS + phase saving, Luby restarts, and incremental assumptions.
@@ -207,7 +219,7 @@ Run `python3 -m sledge mcp` to expose Sledge over stdio (JSON-RPC 2.0) to any MC
 }
 ```
 
-Exposed tools (10): `sledge_info`, `sledge_disasm`, `sledge_ir`, `sledge_decompile`, `sledge_taint`, `sledge_run`, `sledge_equiv`, `sledge_audit`, `sledge_minimize`, `sledge_report`.
+Exposed tools (11): `sledge_info`, `sledge_disasm`, `sledge_ir`, `sledge_decompile`, `sledge_taint`, `sledge_run`, `sledge_equiv`, `sledge_audit`, `sledge_patch`, `sledge_minimize`, `sledge_report`.
 
 ---
 
@@ -231,7 +243,8 @@ Exposed tools (10): `sledge_info`, `sledge_disasm`, `sledge_ir`, `sledge_decompi
 | `stack_smash_O1` | x86-64 Mach-O | `-O1` partial overwrite | `sym` | `hijack:win` | 85 states / 157 ms | **yes** (`FLAG{x64_owned}`) |
 | `dispatch` | x86-64 Mach-O | Function pointer overflow | `sym` | `hijack:win` | 65 states / 39 ms | **yes** (`FLAG{x64_dispatch}`) |
 | `license` | x86-64 Mach-O | 32-bit FNV-like hash | `sym` / `hybrid` | `reach:win` | 2 states (7 ms) / 1 drill (191 ms) | **yes** (`FLAG{x64_cracked}`) |
-| `license_arm64` | **ARM64** Mach-O | 32-bit FNV-like hash | `sym` / `hybrid` | `reach:win` | 1 drill (497 ms) / native M-series CPU | **yes** (`FLAG{arm64_cracked}`) |
+| `license_arm64` | **ARM64** Mach-O | 32-bit FNV-like hash | `sym` / `hybrid` | `reach:win` | 1 drill (160 ms) / native M-series CPU | **yes** (`FLAG{arm64_cracked}`) |
+| `license_rv64` | **RISC-V 64** ELF | 32-bit FNV-like hash | `sym` / `hybrid` | `reach:win` | 1 drill / 3-way equiv + QEMU RV64 CI | **yes** (`FLAG{rv64_cracked}`) |
 | `stack_arm64` | **ARM64** Mach-O | Saved LR (`x30`) overwrite | `sym` | `hijack:win` | bytes `[25..32]` | **yes** (`FLAG{arm64_owned}`) |
 | `dispatch_arm64` | **ARM64** Mach-O | Indirect `blr x8` hijack | `sym` | `hijack:win` | bytes `[25..32]` | **yes** (`FLAG{arm64_dispatch}`) |
 | `pointer_call` | x86-64 ELF | Symbolic indirect load | `concolic` | `hijack:win` | 1 path / 3 ms | **yes** (`FLAG{symaddr}`) |
@@ -265,6 +278,7 @@ python3 -m sledge run      <pie.elf> --goal bug --engine hybrid            # Sha
 python3 -m sledge decompile <binary> [--func SYM]                          # Decompile x86-64 or ARM64 to C-like pseudocode
 python3 -m sledge equiv    <bin_a> <bin_b> --input-size 32                 # Formal equivalence proof / patch witness
 python3 -m sledge audit    <binary>                                        # Checksec + automated verified vulnerability audit
+python3 -m sledge patch    <binary> --out fixed --ret0 vuln --verify-goal bug --trigger-hex <hex>  # Verified binary patcher
 python3 -m sledge minimize <binary> --goal hijack:win                      # Delta Debugging + per-byte attribution
 python3 -m sledge report   <binary> --goal reach:win --out report.html     # Self-contained interactive HTML report
 python3 -m sledge fuzz     <binary> --goal reach:win --guided              # Edge-coverage + CMP-dictionary fuzzer
@@ -279,14 +293,14 @@ python3 -m sledge mcp                                                      # Sta
 | Module | Role |
 |---|---|
 | `sledge/macho.py`, `sledge/elf.py`, `sledge/loader.py` | 64-bit Mach-O (`x86_64`/`arm64`), static ELF64 & PIE/dynamic ELF64 loader |
-| `sledge/x86.py`, `sledge/arm64.py` | Explicit-failure x86-64 and AArch64 instruction decoders |
-| `sledge/ir.py`, `sledge/lift_x86.py`, `sledge/lift_arm64.py` | Dual-arch bit-vector Micro-IR, x86-64/ARM64 lifters, concrete IR evaluator, and block summarizer |
-| `sledge/cpu.py`, `sledge/arm64_exec.py`, `sledge/taint.py` | Bit-exact concrete/symbolic x86-64 & ARM64 engines and zero-solver dynamic taint tracker |
+| `sledge/x86.py`, `sledge/arm64.py`, `sledge/riscv64.py` | Explicit-failure x86-64, AArch64, and RV64IM instruction decoders |
+| `sledge/ir.py`, `sledge/lift_x86.py`, `sledge/lift_arm64.py`, `sledge/lift_riscv64.py` | Tri-arch bit-vector Micro-IR, lifters, concrete IR evaluator, and block summarizer |
+| `sledge/cpu.py`, `sledge/arm64_exec.py`, `sledge/riscv64_exec.py`, `sledge/taint.py` | Bit-exact concrete/symbolic x86-64, ARM64 & RISC-V 64 engines and zero-solver dynamic taint |
 | `sledge/memory.py`, `sledge/models.py` | Copy-on-Write paged memory (`CoWMemory`), libc semantic models, and `ShadowHeap` |
 | `sledge/bv.py`, `sledge/bitblast.py`, `sledge/sat.py`, `sledge/solver.py` | Hash-consed BV DAG, Tseitin bit-blaster, CDCL SAT solver (2WL+1-UIP+LBD), and `SolverBackend` |
 | `sledge/sym.py`, `sledge/hybrid.py` | Symbolic/concolic explorer, `CoverageFuzzer`, and Driller-style `HybridEngine` |
-| `sledge/decompile.py`, `sledge/equiv.py`, `sledge/audit.py` | Dual-arch Micro-IR decompiler, formal Miter equivalence/patch verifier, and checksec auditor |
-| `sledge/minimize.py`, `sledge/report.py`, `sledge/mcp_server.py` | Delta Debugging minimizer, interactive HTML report generator, and 10-tool stdio MCP server |
+| `sledge/decompile.py`, `sledge/equiv.py`, `sledge/audit.py`, `sledge/patch.py` | Tri-arch Micro-IR decompiler, formal Miter equivalence/patch verifier, checksec auditor, and binary patcher |
+| `sledge/minimize.py`, `sledge/report.py`, `sledge/mcp_server.py` | Delta Debugging minimizer, interactive HTML workbench report, and 11-tool stdio MCP server |
 | `sledge/rop.py`, `sledge/cli.py` | Gadget verifier and unified CLI |
 
 ---

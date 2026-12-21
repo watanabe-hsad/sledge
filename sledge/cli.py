@@ -19,15 +19,17 @@ from .equiv import check_program_equiv
 from .hybrid import CoverageFuzzer, HybridEngine
 from .ir import pretty as ir_pretty, summarize_block
 from .lift_arm64 import lift_block as lift_arm64_block
+from .lift_riscv64 import lift_block as lift_riscv64_block
 from .lift_x86 import lift_block as lift_x86_block
 from .loader import load
 from .mcp_server import serve_stdio
 from .minimize import minimize_input
+from .patch import patch_binary
 from .report import generate_html_report
 from .sym import SymbolicExecutor
 from .taint import trace_taint
 from .rop import synthesize_execve, describe
-from . import arm64, x86
+from . import arm64, riscv64, x86
 
 
 def resolve(image: MachO, spec: str) -> int:
@@ -160,13 +162,15 @@ def cmd_run(args) -> int:
     if args.trace:
         cpu = CPU(image, res["input"], record=True)
         cpu.run()
-        is_arm64 = getattr(image, "arch", "x86_64") == "arm64"
+        arch = getattr(image, "arch", "x86_64")
         print("    trace      :")
         for pc in cpu.visited[-20:]:
             try:
-                ins = arm64.decode(cpu.mem, pc) if is_arm64 else x86.decode(cpu.mem, pc)
+                ins = (riscv64.decode(cpu.mem, pc) if arch == "riscv64"
+                       else (arm64.decode(cpu.mem, pc) if arch == "arm64"
+                             else x86.decode(cpu.mem, pc)))
                 print(f"      {pc:#x}  {ins!r}")
-            except (x86.DecodeError, arm64.DecodeError):
+            except (x86.DecodeError, arm64.DecodeError, riscv64.DecodeError):
                 break
     return 0 if res.get("verified") else 1
 
@@ -177,8 +181,11 @@ def cmd_disasm(args) -> int:
     start = resolve(image, args.start) if args.start else text.addr
     stop = resolve(image, args.stop) if args.stop else text.addr + text.size
     mem = CPU(image).mem
-    if getattr(image, "arch", "x86_64") == "arm64":
+    arch = getattr(image, "arch", "x86_64")
+    if arch == "arm64":
         print("\n".join(arm64.disasm(mem, start, stop)))
+    elif arch == "riscv64":
+        print("\n".join(riscv64.disasm(mem, start, stop)))
     else:
         print("\n".join(x86.disasm(mem, start, stop)))
     return 0
@@ -304,6 +311,49 @@ def cmd_audit(args) -> int:
     return 0
 
 
+def cmd_patch(args) -> int:
+    image = load(args.binary)
+    ops: list[dict] = []
+    for spec in (args.nop or []):
+        if ":" in spec:
+            a_s, l_s = spec.split(":", 1)
+            ops.append({"kind": "nop", "addr": resolve(image, a_s), "length": int(l_s, 0)})
+        else:
+            ops.append({"kind": "nop", "addr": resolve(image, spec)})
+    for spec in (args.ret0 or []):
+        ops.append({"kind": "ret0", "addr": resolve(image, spec)})
+    for spec in (args.invert_branch or []):
+        ops.append({"kind": "invert_branch", "addr": resolve(image, spec)})
+    for spec in (args.bytes or []):
+        a_s, h_s = spec.split(":", 1)
+        ops.append({"kind": "bytes", "addr": resolve(image, a_s), "data": bytes.fromhex(h_s)})
+    if not ops:
+        raise SystemExit("sledge patch: specify at least one --nop, --ret0, --invert-branch, or --bytes")
+
+    v_kind, v_addr = parse_goal(image, args.verify_goal) if args.verify_goal else (None, None)
+    trig = bytes.fromhex(args.trigger_hex) if args.trigger_hex else None
+    res = patch_binary(
+        image, args.out, ops,
+        verify_goal=v_kind, verify_addr=v_addr, trigger_input=trig,
+        run_equiv=args.check_equiv, equiv_input_size=args.input_size,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(f"[+] patched ({res['arch']}): {res['source']} -> {res['output']}")
+    for p_item in res["patches"]:
+        print(f"    {p_item['kind']:<14} @ {p_item['vaddr']} (file {p_item['fileoff']}): "
+              f"{p_item['old_hex']} -> {p_item['new_hex']}")
+    if "trigger_check" in res:
+        tc = res["trigger_check"]
+        print(f"    trigger_check  : orig={tc['original_status']} -> patched={tc['patched_status']} "
+              f"(verified_fixed={'YES' if tc['verified_fixed'] else 'NO'})")
+    if "equiv" in res:
+        eq = res["equiv"]
+        print(f"    formal_equiv   : equivalent={eq['equivalent']} (proven={eq['proven']})")
+    return 0
+
+
 def cmd_mcp(_args) -> int:
     return serve_stdio()
 
@@ -315,6 +365,8 @@ def cmd_ir(args) -> int:
     cpu = CPU(image)
     if arch == "arm64":
         insns, stmts = lift_arm64_block(cpu.mem, start, max_insns=args.max_insns)
+    elif arch == "riscv64":
+        insns, stmts = lift_riscv64_block(cpu.mem, start, max_insns=args.max_insns)
     else:
         insns, stmts = lift_x86_block(cpu.mem, start, max_insns=args.max_insns)
     print(f"; block {start:#x} ({arch}: {len(insns)} insns -> {len(stmts)} IR stmts)")
@@ -323,7 +375,7 @@ def cmd_ir(args) -> int:
     print(ir_pretty(stmts))
     if args.summary:
         s = summarize_block(stmts, arch=arch)
-        sp_lbl = "delta_sp" if arch == "arm64" else "delta_rsp"
+        sp_lbl = "delta_sp" if arch in ("arm64", "riscv64") else "delta_rsp"
         print(f"; summary: terminator={s['terminator']} {sp_lbl}={s['delta_rsp']}")
         for rname, expr in s["writes"].items():
             print(f";   {rname} <- {expr}")
@@ -601,6 +653,20 @@ def build_parser() -> argparse.ArgumentParser:
     au_p.add_argument("--backend", choices=("cdcl", "z3", "auto"), default="cdcl")
     au_p.add_argument("--json", action="store_true")
     au_p.set_defaults(func=cmd_audit)
+
+    pt_p = sub.add_parser("patch", help="patch x86-64/ARM64/RISC-V binary and formally verify the fix")
+    pt_p.add_argument("binary")
+    pt_p.add_argument("--out", required=True, help="output path for patched binary")
+    pt_p.add_argument("--nop", action="append", help="ADDR[:LEN] to overwrite with native NOPs")
+    pt_p.add_argument("--ret0", action="append", help="SYM/ADDR to patch with return 0")
+    pt_p.add_argument("--invert-branch", action="append", help="ADDR of conditional branch to invert")
+    pt_p.add_argument("--bytes", action="append", help="ADDR:HEX raw bytes to write")
+    pt_p.add_argument("--verify-goal", help="goal that trigger_hex hit before patch (e.g. hijack:win, bug)")
+    pt_p.add_argument("--trigger-hex", help="hex input proving vulnerability before patch and fix after patch")
+    pt_p.add_argument("--check-equiv", action="store_true", help="run formal equivalence check against original")
+    pt_p.add_argument("--input-size", type=int, default=32)
+    pt_p.add_argument("--json", action="store_true")
+    pt_p.set_defaults(func=cmd_patch)
 
     mcp_p = sub.add_parser("mcp", help="run JSON-RPC 2.0 MCP server over stdio")
     mcp_p.set_defaults(func=cmd_mcp)

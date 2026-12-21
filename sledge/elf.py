@@ -23,6 +23,7 @@ ET_EXEC = 2
 ET_DYN = 3
 EM_X86_64 = 0x3E
 EM_AARCH64 = 0xB7
+EM_RISCV = 0xF3
 PT_LOAD = 1
 PF_X, PF_W, PF_R = 1, 2, 4
 SHT_SYMTAB = 2
@@ -108,8 +109,10 @@ class ELF:
             self.arch = "x86_64"
         elif e_machine == EM_AARCH64:
             self.arch = "arm64"
+        elif e_machine == EM_RISCV:
+            self.arch = "riscv64"
         else:
-            raise ELFError(f"expected x86-64 or aarch64, e_machine={e_machine:#x}")
+            raise ELFError(f"expected x86-64, aarch64, or riscv64, e_machine={e_machine:#x}")
         if e_type not in (ET_EXEC, ET_DYN):
             raise ELFError(f"unsupported ELF type {e_type}")
         self.is_pie = (e_type == ET_DYN)

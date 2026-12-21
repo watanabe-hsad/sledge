@@ -13,14 +13,19 @@ from __future__ import annotations
 import html
 import os
 
-from . import arm64, ir, lift_arm64, lift_x86, x86
+from . import arm64, ir, lift_arm64, lift_riscv64, lift_x86, riscv64, x86
+from .audit import checksec
 from .cpu import CPU
+from .decompile import decompile_function
 from .minimize import minimize_input
+from .taint import trace_taint
 
 
 def _decode_one(arch: str, mem, pc: int):
     if arch == "arm64":
         return arm64.decode(mem, pc)
+    if arch == "riscv64":
+        return riscv64.decode(mem, pc)
     return x86.decode(mem, pc)
 
 
@@ -213,25 +218,51 @@ def generate_html_report(image, result: dict, goal: str, extra_addr: int | None 
         )
     heatmap_html = "".join(byte_cells) if byte_cells else '<div class="empty">Empty input</div>'
 
-    # Micro-IR preview (both x86_64 and arm64!)
+    # Micro-IR preview (x86_64, arm64, and riscv64!)
     ir_text = ""
     try:
         target_start = goal_pc if (goal_pc and image.is_executable(goal_pc)) else image.entry
         if arch == "arm64":
             insns, stmts = lift_arm64.lift_block(cpu.mem, target_start, max_insns=24)
+        elif arch == "riscv64":
+            insns, stmts = lift_riscv64.lift_block(cpu.mem, target_start, max_insns=24)
         else:
             insns, stmts = lift_x86.lift_block(cpu.mem, target_start, max_insns=24)
         s = ir.summarize_block(stmts, arch=arch)
         lines = [f"; block {target_start:#x} ({arch}: {len(insns)} insns -> {len(stmts)} IR stmts)"]
         lines.extend(f";   {ins!r}" for ins in insns)
         lines.append(ir.pretty(stmts))
-        sp_lbl = "delta_sp" if arch == "arm64" else "delta_rsp"
+        sp_lbl = "delta_sp" if arch in ("arm64", "riscv64") else "delta_rsp"
         lines.append(f"; summary: terminator={s['terminator']} {sp_lbl}={s['delta_rsp']}")
         for rname, expr in s["writes"].items():
             lines.append(f";   {rname} <- {expr}")
         ir_text = "\n".join(lines)
     except Exception as exc:
         ir_text = f"; IR lifting unavailable for target block: {exc}"
+
+    # Decompiled C-like pseudocode + Checksec badges + Dynamic taint
+    try:
+        dec_code = decompile_function(image, start=image.entry)["code"]
+    except Exception as exc:
+        dec_code = f"// Decompilation unavailable: {exc}"
+
+    cs = checksec(image)
+    cs_badges = " ".join([
+        f'<span class="pill {"ok" if cs["pie"] else "err"}">PIE:{"ON" if cs["pie"] else "OFF"}</span>',
+        f'<span class="pill {"ok" if cs["nx"] else "err"}">NX:{"ON" if cs["nx"] else "OFF"}</span>',
+        f'<span class="pill {"ok" if cs["canary"] else "err"}">CANARY:{"ON" if cs["canary"] else "OFF"}</span>',
+    ])
+    taint_summary = ""
+    if replay_in:
+        try:
+            t_res = trace_taint(image, replay_in)
+            taint_summary = (
+                f"{len(t_res['tainted_branches'])} tainted branches · "
+                f"{len(t_res['tainted_addresses'])} tainted addrs · "
+                f"{len(t_res['tainted_control_flow'])} tainted CF sinks"
+            )
+        except Exception:
+            taint_summary = "unavailable"
 
     # Shadow Heap table
     heap_rows = []
@@ -334,7 +365,7 @@ th {{ color: var(--muted); font-size: 11px; text-transform: uppercase; }}
       <h1>Sledge Binary Analysis Report</h1>
       <div class="sub">{html.escape(image.path)} · {arch} · {abi} · entry={image.entry:#x}</div>
     </div>
-    <div>{verified_badge}</div>
+    <div>{cs_badges} {verified_badge}</div>
   </header>
 
   {bug_banner}
@@ -371,8 +402,17 @@ th {{ color: var(--muted); font-size: 11px; text-transform: uppercase; }}
   </div>
 
   <div class="section">
-    <h2>Micro-IR Lift &amp; Algebraic Summary ({arch})</h2>
-    <pre>{html.escape(ir_text)}</pre>
+    <div class="split">
+      <div>
+        <h2>Decompiled Pseudocode ({arch})</h2>
+        <pre>{html.escape(dec_code)}</pre>
+      </div>
+      <div>
+        <h2>Micro-IR Lift &amp; Algebraic Summary ({arch})</h2>
+        <pre>{html.escape(ir_text)}</pre>
+      </div>
+    </div>
+    <div class="inspector" style="margin-top:12px">Dynamic Taint Summary: {html.escape(taint_summary or 'n/a')}</div>
   </div>
 
   <div class="section">

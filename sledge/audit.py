@@ -10,7 +10,7 @@ from __future__ import annotations
 import struct
 import time
 
-from . import arm64, x86
+from . import arm64, riscv64, x86
 from .cpu import CPU
 from .hybrid import HybridEngine
 from .minimize import minimize_input
@@ -70,6 +70,11 @@ def checksec(image) -> dict:
             if arch == "arm64":
                 insn = arm64.decode(cpu.mem, pc)
                 if insn.op in ("blr", "br"):
+                    indirect_calls += 1
+                pc += 4
+            elif arch == "riscv64":
+                insn = riscv64.decode(cpu.mem, pc)
+                if insn.op == "jalr" and not (insn.rd == 0 and insn.rs1 == 1 and insn.imm == 0):
                     indirect_calls += 1
                 pc += 4
             else:

@@ -11,7 +11,7 @@ from __future__ import annotations
 import time
 from collections import defaultdict
 
-from . import arm64, bv, x86
+from . import arm64, bv, riscv64, x86
 from .sym import SymbolicExecutor
 
 
@@ -88,15 +88,46 @@ def trace_taint(image, data: bytes, max_steps: int = 100_000) -> dict:
         try:
             insn = ex.icache.get(pc)
             if insn is None:
-                insn = (arm64.decode(ex.image_mem, pc)
-                        if arch == "arm64" else x86.decode(ex.image_mem, pc))
+                insn = (riscv64.decode(ex.image_mem, pc) if arch == "riscv64"
+                        else (arm64.decode(ex.image_mem, pc) if arch == "arm64"
+                              else x86.decode(ex.image_mem, pc)))
                 ex.icache[pc] = insn
         except Exception as exc:
             status = f"decode_error:{exc}"
             break
 
         # Observe tainted branches & indirect control flow BEFORE stepping
-        if arch == "arm64":
+        if arch == "riscv64":
+            if insn.op in ("beq", "bne", "blt", "bge", "bltu", "bgeu"):
+                a, b = st.regs[insn.rs1], st.regs[insn.rs2]
+                if insn.op == "beq": cond = bv.b_eq(a, b)
+                elif insn.op == "bne": cond = bv.b_ne(a, b)
+                elif insn.op == "blt": cond = bv.b_slt(a, b)
+                elif insn.op == "bge": cond = bv.b_not(bv.b_slt(a, b))
+                elif insn.op == "bltu": cond = bv.b_ult(a, b)
+                else: cond = bv.b_not(bv.b_ult(a, b))
+                taken = bool(bv.evaluate(cond, ex.model))
+                if cond.op != "const":
+                    offs = _offsets_of(cond)
+                    if offs:
+                        tainted_branches.append({"pc": pc, "op": insn.op, "taken": taken, "offsets": offs})
+                st.rip = insn.target if taken else ((pc + 4) & 0xFFFFFFFFFFFFFFFF)
+                steps += 1
+                continue
+            if insn.op == "jalr":
+                tgt = bv.b_and(bv.b_add(st.regs[insn.rs1], bv.const(insn.imm & 0xFFFFFFFFFFFFFFFF, 64)),
+                               bv.const(~1 & 0xFFFFFFFFFFFFFFFF, 64))
+                if tgt.op != "const":
+                    offs = _offsets_of(tgt)
+                    resolved = bv.evaluate(tgt, ex.model) & 0xFFFFFFFFFFFFFFFF
+                    if offs:
+                        tainted_cf.append({"pc": pc, "op": "jalr", "resolved": resolved, "offsets": offs})
+                    if insn.rd != 0:
+                        st.regs[insn.rd] = bv.const((pc + 4) & 0xFFFFFFFFFFFFFFFF, 64)
+                    st.rip = resolved
+                    steps += 1
+                    continue
+        elif arch == "arm64":
             if insn.op == "b.cond":
                 cond = ex._cond(insn.cond, st.flags)
                 if cond.op != "const":

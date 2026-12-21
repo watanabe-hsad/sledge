@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import sys
 
-from . import __version__, arm64, ir, lift_arm64, lift_x86, x86
+from . import __version__, arm64, ir, lift_arm64, lift_riscv64, lift_x86, riscv64, x86
 from .audit import audit_binary
 from .cpu import CPU
 from .decompile import decompile_function
@@ -21,6 +21,7 @@ from .equiv import check_program_equiv
 from .hybrid import HybridEngine
 from .loader import load
 from .minimize import minimize_input
+from .patch import patch_binary
 from .report import generate_html_report
 from .sym import SymbolicExecutor
 from .taint import trace_taint
@@ -160,6 +161,22 @@ TOOLS = [
             "required": ["binary"],
         },
     },
+    {
+        "name": "sledge_patch",
+        "description": "Apply verified binary patches (nop, ret0, invert_branch, bytes) across x86-64/ARM64/RISC-V 64 and verify remediation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": {"type": "string"},
+                "output": {"type": "string"},
+                "ops": {"type": "array", "description": "List of patch dicts: {kind, addr, [length|data]}"},
+                "verify_goal": {"type": "string"},
+                "trigger_hex": {"type": "string"},
+                "check_equiv": {"type": "boolean", "default": False},
+            },
+            "required": ["binary", "output", "ops"],
+        },
+    },
 ]
 
 
@@ -200,9 +217,10 @@ def _call_tool(name: str, args: dict) -> dict:
         start = _resolve(img, args["start"]) if args.get("start") else sec.addr
         stop = min(sec.addr + sec.size, start + int(args.get("max_bytes", 128)))
         mem = CPU(img).mem
-        lines = (arm64.disasm(mem, start, stop)
-                 if getattr(img, "arch", "x86_64") == "arm64"
-                 else x86.disasm(mem, start, stop))
+        lines = (riscv64.disasm(mem, start, stop) if getattr(img, "arch", "x86_64") == "riscv64"
+                 else (arm64.disasm(mem, start, stop)
+                       if getattr(img, "arch", "x86_64") == "arm64"
+                       else x86.disasm(mem, start, stop)))
         return {"arch": getattr(img, "arch", "x86_64"), "start": hex(start), "lines": lines}
 
     if name == "sledge_ir":
@@ -213,6 +231,8 @@ def _call_tool(name: str, args: dict) -> dict:
         mem = CPU(img).mem
         if arch == "arm64":
             insns, stmts = lift_arm64.lift_block(mem, start, max_insns=max_insns)
+        elif arch == "riscv64":
+            insns, stmts = lift_riscv64.lift_block(mem, start, max_insns=max_insns)
         else:
             insns, stmts = lift_x86.lift_block(mem, start, max_insns=max_insns)
         summary = ir.summarize_block(stmts, arch=arch)
@@ -296,6 +316,24 @@ def _call_tool(name: str, args: dict) -> dict:
         img = load(args["binary"])
         return audit_binary(img, input_size=int(args.get("input_size", 64)),
                             time_limit=float(args.get("time_limit", 4.0)))
+
+    if name == "sledge_patch":
+        img = load(args["binary"])
+        norm_ops = []
+        for op in args["ops"]:
+            item = dict(op)
+            if isinstance(item.get("addr"), str):
+                item["addr"] = _resolve(img, item["addr"])
+            if "data" in item and isinstance(item["data"], str):
+                item["data"] = bytes.fromhex(item["data"])
+            norm_ops.append(item)
+        v_kind, v_addr = _parse_goal(img, args["verify_goal"]) if args.get("verify_goal") else (None, None)
+        trig = bytes.fromhex(args["trigger_hex"]) if args.get("trigger_hex") else None
+        return patch_binary(
+            img, args["output"], norm_ops,
+            verify_goal=v_kind, verify_addr=v_addr, trigger_input=trig,
+            run_equiv=bool(args.get("check_equiv", False)),
+        )
 
     raise KeyError(f"unknown tool {name!r}")
 

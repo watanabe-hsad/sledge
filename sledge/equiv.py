@@ -46,7 +46,7 @@ def _collect_program_outcomes(image, input_size: int, max_states: int = 2000,
     orig_fork = getattr(ex, "fork", None)
     orig_branch = getattr(ex, "_branch", None)
 
-    if arch == "arm64":
+    if arch in ("arm64", "riscv64"):
         def _tracked_branch(st, cond: bv.BV, taken: int, fall: int):
             if cond.op == "const":
                 st.rip = taken if cond.args[0] else fall
@@ -99,8 +99,8 @@ def _collect_program_outcomes(image, input_size: int, max_states: int = 2000,
         if kind == "fork":
             work.extend(payload)
         elif kind == "halt":
-            # Read exit code register (x0 on arm64, rdi on x86_64)
-            rc_reg = st.regs[0] if arch == "arm64" else st.regs[7]
+            # Read exit code register (a0=10 on riscv64, x0=0 on arm64, rdi=7 on x86_64)
+            rc_reg = st.regs[10] if arch == "riscv64" else (st.regs[0] if arch == "arm64" else st.regs[7])
             rc_s = str(bv.cval(rc_reg) & 0xFF) if bv.is_const(rc_reg) else "sym"
             outcomes.append(_Outcome("exit", rc_s, bvs, st.input_pos))
         elif kind == "goal" and payload.get("kind") == "bug":

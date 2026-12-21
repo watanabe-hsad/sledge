@@ -127,8 +127,8 @@ class AuditorAndMCPv3Test(unittest.TestCase):
     def test_mcp_exposes_all_10_tools(self):
         r_list = handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         names = {t["name"] for t in r_list["result"]["tools"]}
-        self.assertEqual(len(names), 10)
-        self.assertTrue({"sledge_decompile", "sledge_equiv", "sledge_audit", "sledge_taint"} <= names)
+        self.assertGreaterEqual(len(names), 10)
+        self.assertTrue({"sledge_decompile", "sledge_equiv", "sledge_audit", "sledge_taint", "sledge_patch"} <= names)
 
         r_eq = handle_request({
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",

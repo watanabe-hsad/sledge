@@ -8,7 +8,7 @@ readable C-like pseudocode.
 
 from __future__ import annotations
 
-from . import arm64, bv, ir, lift_arm64, lift_x86, x86
+from . import arm64, bv, ir, lift_arm64, lift_riscv64, lift_x86, riscv64, x86
 from .cpu import CPU
 
 
@@ -144,6 +144,8 @@ def _discover_blocks(image, mem, start: int, max_blocks: int = 32) -> dict[int, 
         try:
             if arch == "arm64":
                 insns, stmts = lift_arm64.lift_block(mem, addr, max_insns=48)
+            elif arch == "riscv64":
+                insns, stmts = lift_riscv64.lift_block(mem, addr, max_insns=48)
             else:
                 insns, stmts = lift_x86.lift_block(mem, addr, max_insns=48)
         except Exception:
@@ -162,6 +164,18 @@ def _discover_blocks(image, mem, start: int, max_blocks: int = 32) -> dict[int, 
                     work.append(last_insn.target)
                 work.append(fall)
             elif last_insn.op in ("bl", "blr"):
+                work.append(fall)
+        elif arch == "riscv64":
+            if last_insn.op == "jal":
+                if last_insn.target is not None:
+                    work.append(last_insn.target)
+                if last_insn.rd != 0:
+                    work.append(fall)
+            elif last_insn.op in ("beq", "bne", "blt", "bge", "bltu", "bgeu"):
+                if last_insn.target is not None:
+                    work.append(last_insn.target)
+                work.append(fall)
+            elif last_insn.op in ("jalr", "ecall") and (last_insn.op == "ecall" or last_insn.rd != 0):
                 work.append(fall)
         else:
             if last_insn.op == "jmp":
@@ -193,9 +207,12 @@ def decompile_function(image, start: int | None = None, name: str | None = None,
     fn_name = name or rev_sym.get(entry, f"sub_{entry:x}")
     blocks = _discover_blocks(image, mem, entry, max_blocks=max_blocks)
 
-    arg_regs = ("x0", "x1", "x2", "x3") if arch == "arm64" else ("rdi", "rsi", "rdx", "rcx")
-    ret_reg = "x0" if arch == "arm64" else "rax"
-    frame_regs = {"sp", "x29", "x30"} if arch == "arm64" else {"rsp", "rbp"}
+    arg_regs = (("a0", "a1", "a2", "a3") if arch == "riscv64"
+                else (("x0", "x1", "x2", "x3") if arch == "arm64"
+                      else ("rdi", "rsi", "rdx", "rcx")))
+    ret_reg = "a0" if arch == "riscv64" else ("x0" if arch == "arm64" else "rax")
+    frame_regs = ({"sp", "ra", "s0"} if arch == "riscv64"
+                  else ({"sp", "x29", "x30"} if arch == "arm64" else {"rsp", "rbp"}))
 
     lines: list[str] = [
         f"// Decompiled by Sledge Micro-IR ({arch}) @ {entry:#x}",
@@ -236,14 +253,19 @@ def decompile_function(image, start: int | None = None, name: str | None = None,
                     args_fmt.append(v)
             lines.append(f"    {callee}({', '.join(args_fmt)});")
         elif isinstance(last_stmt, ir.Syscall):
-            nr_reg = ("x16" if getattr(image, "abi", "macho") == "macho" else "x8") if arch == "arm64" else "rax"
+            nr_reg = ("a7" if arch == "riscv64"
+                      else (("x16" if getattr(image, "abi", "macho") == "macho" else "x8")
+                            if arch == "arm64" else "rax"))
             nr = _fmt_val(writes[nr_reg], image, mem, rev_sym, arch) if nr_reg in writes else nr_reg
             args_fmt = [_fmt_val(writes[ar], image, mem, rev_sym, arch) for ar in arg_regs[:3] if ar in writes]
             lines.append(f"    syscall({nr}" + (f", {', '.join(args_fmt)}" if args_fmt else "") + ");")
         elif isinstance(last_stmt, ir.Branch):
-            # Evaluate branch condition using the block's final flag state
-            names = ir.ARM64_REGS if arch == "arm64" else x86.REG64
-            fnames = ("n", "z", "c", "v") if arch == "arm64" else ("cf", "pf", "af", "zf", "sf", "of")
+            # Evaluate branch condition using the block's final flag/register state
+            names = (ir.RV64_REGS if arch == "riscv64"
+                     else (ir.ARM64_REGS if arch == "arm64" else x86.REG64))
+            fnames = (() if arch == "riscv64"
+                      else (("n", "z", "c", "v") if arch == "arm64"
+                            else ("cf", "pf", "af", "zf", "sf", "of")))
             b_regs = [bv.var(n, 64) for n in names]
             b_xmm = [bv.var(f"xmm{i}", 128) for i in range(16)]
             b_flags = {k: bv.var(f"f_{k}", 1) for k in fnames}

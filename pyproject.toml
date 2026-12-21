@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sledge"
-version = "3.0.0"
-description = "Dual-architecture (x86-64 & ARM64) symbolic, concolic, hybrid binary analysis, Micro-IR decompiler, formal equivalence verifier, checksec auditor, and MCP server"
-keywords = ["symbolic-execution", "concolic", "fuzzing", "x86-64", "arm64", "aarch64", "mach-o", "elf", "sat-solver", "micro-ir", "memory-safety", "mcp"]
+version = "4.0.0"
+description = "Tri-architecture (x86-64, ARM64 & RISC-V 64) symbolic, concolic, hybrid binary analysis, Micro-IR decompiler, formal equivalence verifier, binary patcher, checksec auditor, and 11-tool MCP server"
+keywords = ["symbolic-execution", "concolic", "fuzzing", "x86-64", "arm64", "aarch64", "riscv64", "mach-o", "elf", "sat-solver", "micro-ir", "decompiler", "binary-patching", "memory-safety", "mcp"]
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}

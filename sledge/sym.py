@@ -70,9 +70,13 @@ class State:
 
 class SymbolicExecutor:
     def __new__(cls, image, *args, **kwargs):
-        if cls is SymbolicExecutor and getattr(image, "arch", "x86_64") == "arm64":
+        arch = getattr(image, "arch", "x86_64")
+        if cls is SymbolicExecutor and arch == "arm64":
             from .arm64_exec import Arm64SymbolicExecutor
             return Arm64SymbolicExecutor(image, *args, **kwargs)
+        if cls is SymbolicExecutor and arch == "riscv64":
+            from .riscv64_exec import Riscv64SymbolicExecutor
+            return Riscv64SymbolicExecutor(image, *args, **kwargs)
         return super().__new__(cls)
 
     def __init__(self, image, max_states: int = 200_000,

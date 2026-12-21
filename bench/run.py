@@ -29,6 +29,8 @@ CASES = [
      "x86-64 hash (fuzz + concolic)"),
     ("license_arm64", "targets/arm64/bin/license_arm64", "reach:win", "hybrid", 16,
      "ARM64 32-bit hash (hybrid)"),
+    ("license_rv64", "targets/riscv64/bin/license_rv64", "reach:win", "hybrid", 16,
+     "RISC-V 64 32-bit hash (hybrid)"),
     ("stack_arm64", "targets/arm64/bin/stack_arm64", "hijack:win", "fork", 64,
      "ARM64 saved LR (x30) overwrite"),
     ("dispatch_arm64", "targets/arm64/bin/dispatch_arm64", "hijack:win", "fork", 64,

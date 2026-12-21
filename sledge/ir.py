@@ -13,6 +13,12 @@ from . import bv
 from .x86 import REG64
 
 ARM64_REGS = [f"x{i}" for i in range(31)] + ["sp"]
+RV64_REGS = [
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2",
+    "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
+    "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7",
+    "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
+]
 
 
 def reg_label(idx: int, bank: str = "gpr", arch: str = "x86_64") -> str:
@@ -20,6 +26,8 @@ def reg_label(idx: int, bank: str = "gpr", arch: str = "x86_64") -> str:
         return f"xmm{idx}"
     if arch == "arm64":
         return ARM64_REGS[idx]
+    if arch == "riscv64":
+        return RV64_REGS[idx]
     return REG64[idx]
 
 
@@ -318,9 +326,9 @@ def summarize_block(stmts: list[Stmt], arch: str = "x86_64") -> dict:
     (31 GPRs + SP=31). Returns register updates, constant stack delta,
     memory writes, and the block terminator kind.
     """
-    names = ARM64_REGS if arch == "arm64" else REG64
-    sp_idx = 31 if arch == "arm64" else 4
-    flag_names = ("n", "z", "c", "v") if arch == "arm64" else ("cf", "pf", "af", "zf", "sf", "of")
+    names = RV64_REGS if arch == "riscv64" else (ARM64_REGS if arch == "arm64" else REG64)
+    sp_idx = 2 if arch == "riscv64" else (31 if arch == "arm64" else 4)
+    flag_names = () if arch == "riscv64" else (("n", "z", "c", "v") if arch == "arm64" else ("cf", "pf", "af", "zf", "sf", "of"))
     init_regs = [bv.var(name, 64) for name in names]
     regs = list(init_regs)
     xmm = [bv.var(f"xmm{i}", 128) for i in range(16)]
