@@ -82,6 +82,11 @@ class Result:
                 f"exit={self.exit_code} out={self.stdout!r} cause={self.cause!r}>")
 
 
+def _sdiv_trunc(sa: int, sb: int) -> int:
+    q = abs(sa) // abs(sb)
+    return -q if (sa < 0) ^ (sb < 0) else q
+
+
 class CPU:
     def __new__(cls, image, *args, **kwargs):
         arch = getattr(image, "arch", "x86_64")
@@ -262,7 +267,7 @@ class CPU:
                 self.flags |= OF
         elif a == sign:
             self.flags |= OF
-        if (a ^ delta ^ res) & 0x10:
+        if (a ^ 1 ^ res) & 0x10:
             self.flags |= AF
         self.flags |= old_cf
         self._szp(res, op.size)
@@ -299,17 +304,22 @@ class CPU:
             return
         if kind == "shl":
             res = (a << count) & mask
-            cf = (a >> (bits - count)) & 1
+            cf = (a >> (bits - count)) & 1 if count <= bits else 0
             of = ((res >> (bits - 1)) & 1) ^ cf
         elif kind == "shr":
             res = a >> count
-            cf = (a >> (count - 1)) & 1
+            cf = (a >> (count - 1)) & 1 if count <= bits else 0
             of = (a >> (bits - 1)) & 1
         elif kind == "rol":
             r = count & (bits - 1)
             res = ((a << r) | (a >> (bits - r))) & mask if r else a
             cf = res & 1
             of = ((res >> (bits - 1)) & 1) ^ cf
+            self.flags &= ~(CF | OF)
+            if cf:
+                self.flags |= CF
+            if of:
+                self.flags |= OF
             self.write_op(op, insn, res)
             return
         elif kind == "ror":
@@ -317,12 +327,17 @@ class CPU:
             res = ((a >> r) | (a << (bits - r))) & mask if r else a
             cf = (res >> (bits - 1)) & 1
             of = cf ^ ((res >> (bits - 2)) & 1)
+            self.flags &= ~(CF | OF)
+            if cf:
+                self.flags |= CF
+            if of:
+                self.flags |= OF
             self.write_op(op, insn, res)
             return
         else:
             signed = a - (1 << bits) if a & (1 << (bits - 1)) else a
             res = (signed >> count) & mask
-            cf = (a >> (count - 1)) & 1
+            cf = (a >> min(count - 1, bits - 1)) & 1
             of = 0
         self.flags &= ~(CF | OF | AF)
         if cf:
@@ -561,9 +576,12 @@ class CPU:
                 a = self.regs[0] & mask
                 b = self.read_op(insn.dst, insn) & mask
                 full = self._signed(a, size) * self._signed(b, size)
-                self.regs[0] = full & mask
-                self.regs[2] = (full >> bits) & mask
-                res = self.regs[0]
+                if size == 1:
+                    self.write_reg(x86.Reg(0, 2), full & 0xFFFF)
+                else:
+                    self.write_reg(x86.Reg(0, size), full & mask)
+                    self.write_reg(x86.Reg(2, size), (full >> bits) & mask)
+                res = full & mask
             elif insn.src2 is not None:
                 a = self.read_op(insn.src, insn) & mask
                 b = insn.src2.value & mask
@@ -590,8 +608,11 @@ class CPU:
             full = a * b
             lo = full & mask
             hi = (full >> bits) & mask
-            self.write_reg(x86.Reg(0, size), lo)
-            self.write_reg(x86.Reg(2, size), hi)
+            if size == 1:
+                self.write_reg(x86.Reg(0, 2), full & 0xFFFF)
+            else:
+                self.write_reg(x86.Reg(0, size), lo)
+                self.write_reg(x86.Reg(2, size), hi)
             self.flags &= ~(CF | OF)
             if hi:
                 self.flags |= CF | OF
@@ -603,20 +624,25 @@ class CPU:
             divisor = self.read_op(insn.dst, insn) & mask
             if divisor == 0:
                 raise ZeroDivisionError("division by zero")
-            hi = self.regs[2] & mask
-            lo = self.regs[0] & mask
-            if op == "div":
-                dividend = (hi << bits) | lo
-                q, r = divmod(dividend, divisor)
+            if size == 1:
+                div_u = self.regs[0] & 0xFFFF
             else:
+                hi = self.regs[2] & mask
+                lo = self.regs[0] & mask
                 div_u = (hi << bits) | lo
+            if op == "div":
+                q, r = divmod(div_u, divisor)
+            else:
                 sbit = 1 << (2 * bits - 1)
                 dividend = div_u - (1 << (2 * bits)) if div_u & sbit else div_u
                 sdiv = self._signed(divisor, size)
-                q = int(dividend / sdiv)          # truncate toward zero (x86 semantics)
+                q = _sdiv_trunc(dividend, sdiv)   # exact truncate toward zero
                 r = dividend - q * sdiv
-            self.write_reg(x86.Reg(0, size), q & mask)
-            self.write_reg(x86.Reg(2, size), r & mask)
+            if size == 1:
+                self.write_reg(x86.Reg(0, 2), ((r & 0xFF) << 8) | (q & 0xFF))
+            else:
+                self.write_reg(x86.Reg(0, size), q & mask)
+                self.write_reg(x86.Reg(2, size), r & mask)
             return None
         if op in ("shl", "shr", "sar", "rol", "ror"):
             count = self.read_op(insn.src, insn) if insn.src is not None else 1
@@ -660,7 +686,7 @@ class CPU:
             v = self.regs[0] & 0xFFFF
             if v & 0x8000:
                 v -= 1 << 16
-            self.regs[0] = (self.regs[0] & ~0xFFFFFFFF) | (v & 0xFFFFFFFF)
+            self.regs[0] = v & 0xFFFFFFFF
             return None
         if op == "cqo":
             self.regs[2] = MASK64 if self.regs[0] & (1 << 63) else 0
@@ -681,9 +707,33 @@ class CPU:
         if op == "cmovcc":
             if self._cond(insn.cond):
                 self.write_op(insn.dst, insn, self.read_op(insn.src, insn))
+            elif insn.dst.size == 4 and isinstance(insn.dst, x86.Reg):
+                self.regs[insn.dst.idx] &= 0xFFFFFFFF
             return None
         if op == "setcc":
             self.write_op(insn.dst, insn, 1 if self._cond(insn.cond) else 0)
+            return None
+        if op in ("bsf", "bsr"):
+            size = insn.dst.size
+            mask = self._mask(size)
+            src = self.read_op(insn.src, insn) & mask
+            if src == 0:
+                self.flags |= ZF
+            else:
+                self.flags &= ~ZF
+                idx = (src & -src).bit_length() - 1 if op == "bsf" else src.bit_length() - 1
+                self.write_op(insn.dst, insn, idx)
+            return None
+        if op == "cmpxchg":
+            size = insn.dst.size
+            acc = self.read_reg(x86.Reg(0, size))
+            dst = self.read_op(insn.dst, insn)
+            src = self.read_op(insn.src, insn)
+            self._alu("cmp", acc, dst, size)
+            if acc == dst:
+                self.write_op(insn.dst, insn, src)
+            else:
+                self.write_reg(x86.Reg(0, size), dst)
             return None
         if op == "int3":
             return "crash"

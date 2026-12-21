@@ -35,11 +35,15 @@ def checksec(image) -> dict:
     arch = getattr(image, "arch", "x86_64")
     abi = getattr(image, "abi", "macho")
 
-    # PIE detection
+    # PIE / NX / RELRO detection
+    stack_exec = False
+    relro = False
     if abi == "linux":
         pie = bool(getattr(image, "is_pie", False))
         # ELF PF_W=2, PF_X=1 -> RWX if (prot & 3) == 3
         has_rwx = any((seg.prot & 3) == 3 for seg in image.segments)
+        stack_exec = bool(getattr(image, "stack_executable", False))
+        relro = bool(getattr(image, "has_relro", False))
     else:
         # Mach-O flags at offset 24: MH_PIE = 0x200000
         flags = struct.unpack_from("<I", image.data, 24)[0] if len(image.data) >= 28 else 0
@@ -47,7 +51,7 @@ def checksec(image) -> dict:
         # Mach-O VM_PROT_WRITE=2, VM_PROT_EXECUTE=4
         has_rwx = any((seg.prot & 6) == 6 for seg in image.segments)
 
-    nx = not has_rwx
+    nx = (not has_rwx) and (not stack_exec)
 
     # Scan imports & symbols for canary and dangerous sinks
     all_names = set(image.symbols.keys()) | set(getattr(image, "stub_for", {}).keys())
@@ -76,7 +80,7 @@ def checksec(image) -> dict:
                 insn = riscv64.decode(cpu.mem, pc)
                 if insn.op == "jalr" and not (insn.rd == 0 and insn.rs1 == 1 and insn.imm == 0):
                     indirect_calls += 1
-                pc += 4
+                pc += insn.length
             else:
                 if cpu.mem.read(pc, 4) == b"\xf3\x0f\x1e\xfa":
                     cet = True
@@ -94,6 +98,8 @@ def checksec(image) -> dict:
         "abi": abi,
         "pie": pie,
         "nx": nx,
+        "relro": relro,
+        "stack_executable": stack_exec,
         "canary": canary,
         "cet_ibt": cet,
         "dynamic": bool(getattr(image, "is_dynamic", False)),

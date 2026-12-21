@@ -25,6 +25,8 @@ EM_X86_64 = 0x3E
 EM_AARCH64 = 0xB7
 EM_RISCV = 0xF3
 PT_LOAD = 1
+PT_GNU_STACK = 0x6474E551
+PT_GNU_RELRO = 0x6474E552
 PF_X, PF_W, PF_R = 1, 2, 4
 SHT_SYMTAB = 2
 SHT_RELA = 4
@@ -33,6 +35,11 @@ SHF_EXECINSTR = 0x4
 R_X86_64_GLOB_DAT = 6
 R_X86_64_JUMP_SLOT = 7
 R_X86_64_RELATIVE = 8
+R_AARCH64_GLOB_DAT = 1025
+R_AARCH64_JUMP_SLOT = 1026
+R_AARCH64_RELATIVE = 1027
+R_RISCV_RELATIVE = 3
+R_RISCV_JUMP_SLOT = 5
 
 PIE_BASE = 0x555555554000
 EXTERN_BASE = 0x7FFE00000000
@@ -90,6 +97,8 @@ class ELF:
         self.reloc_patches: dict[int, int] = {}    # vaddr -> 8-byte relocated value
         self.is_pie = False
         self.is_dynamic = False
+        self.stack_executable = False
+        self.has_relro = False
         self.pie_base = 0
         self._requested_pie_base = pie_base
         self.entry = 0
@@ -127,6 +136,10 @@ class ELF:
             if p_type == PT_LOAD:
                 self.segments.append(Segment(
                     f"PT_LOAD{i}", base + p_vaddr, p_memsz, p_offset, p_filesz, p_flags))
+            elif p_type == PT_GNU_STACK:
+                self.stack_executable = bool(p_flags & PF_X)
+            elif p_type == PT_GNU_RELRO:
+                self.has_relro = True
 
         # section headers: symbol tables, dynamic relocations, executable sections
         sections = []
@@ -227,15 +240,24 @@ class ELF:
         data = self.data
         entsize = sec["entsize"] or 24
         count = sec["size"] // entsize
+        if self.arch == "arm64":
+            rel_type = R_AARCH64_RELATIVE
+            slot_types = (R_AARCH64_JUMP_SLOT, R_AARCH64_GLOB_DAT)
+        elif self.arch == "riscv64":
+            rel_type = R_RISCV_RELATIVE
+            slot_types = (R_RISCV_JUMP_SLOT,)
+        else:
+            rel_type = R_X86_64_RELATIVE
+            slot_types = (R_X86_64_JUMP_SLOT, R_X86_64_GLOB_DAT)
         for i in range(count):
             off = sec["offset"] + i * entsize
             r_offset, r_info, r_addend = struct.unpack_from("<QQq", data, off)
             r_type = r_info & 0xFFFFFFFF
             r_sym = r_info >> 32
             slot_addr = base + r_offset
-            if r_type == R_X86_64_RELATIVE:
+            if r_type == rel_type:
                 self.reloc_patches[slot_addr] = (base + r_addend) & 0xFFFFFFFFFFFFFFFF
-            elif r_type in (R_X86_64_JUMP_SLOT, R_X86_64_GLOB_DAT):
+            elif r_type in slot_types:
                 if 0 <= r_sym < len(dynsyms):
                     sym_name, st_shndx, val = dynsyms[r_sym]
                     if sym_name:

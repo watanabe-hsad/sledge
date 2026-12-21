@@ -32,6 +32,14 @@ def _sext32(val: int) -> int:
     return _sx_int(val & 0xFFFFFFFF, 32) & MASK64
 
 
+def _sdiv_trunc(sa: int, sb: int) -> tuple[int, int]:
+    """Exact integer signed division truncated toward zero (no float64)."""
+    q = abs(sa) // abs(sb)
+    if (sa < 0) ^ (sb < 0):
+        q = -q
+    return q, sa - q * sb
+
+
 # ================================================================ Riscv64CPU
 class Riscv64CPU:
     """Bit-exact concrete RV64IM interpreter with edge-coverage & CMP feedback."""
@@ -114,7 +122,7 @@ class Riscv64CPU:
             if self.track_cov:
                 self.edges.add(((self._prev_pc >> 2) ^ pc) & 0xFFFF)
                 self._prev_pc = pc
-            if not self.image.is_executable(pc) or (pc & 3) != 0:
+            if not self.image.is_executable(pc) or (pc & 1) != 0:
                 return Result("crash", pc, self.steps, bytes(self.stdout),
                               cause="pc outside executable text")
             if self.record:
@@ -126,7 +134,7 @@ class Riscv64CPU:
                     self.icache[pc] = insn
             except riscv64.DecodeError as exc:
                 return Result("crash", pc, self.steps, bytes(self.stdout), cause=str(exc))
-            self.rip = (pc + 4) & MASK64
+            self.rip = (pc + insn.length) & MASK64
             try:
                 stop = self._exec(insn)
             except MemorySafetyBug as bug:
@@ -226,14 +234,24 @@ class Riscv64CPU:
         if op == "divu": self._w(insn.rd, MASK64 if b == 0 else a // b); return None
         if op == "remu": self._w(insn.rd, a if b == 0 else a % b); return None
         if op == "div":
-            self._w(insn.rd, MASK64 if b == 0 else int(_sx_int(a, 64) / _sx_int(b, 64)))
+            if b == 0:
+                self._w(insn.rd, MASK64)
+            else:
+                sa, sb = _sx_int(a, 64), _sx_int(b, 64)
+                if sa == -(1 << 63) and sb == -1:
+                    self._w(insn.rd, sa)
+                else:
+                    self._w(insn.rd, _sdiv_trunc(sa, sb)[0])
             return None
         if op == "rem":
             if b == 0:
                 self._w(insn.rd, a)
             else:
                 sa, sb = _sx_int(a, 64), _sx_int(b, 64)
-                self._w(insn.rd, sa - int(sa / sb) * sb)
+                if sa == -(1 << 63) and sb == -1:
+                    self._w(insn.rd, 0)
+                else:
+                    self._w(insn.rd, _sdiv_trunc(sa, sb)[1])
             return None
         if op == "divuw":
             a32, b32 = a & 0xFFFFFFFF, b & 0xFFFFFFFF
@@ -245,11 +263,21 @@ class Riscv64CPU:
             return None
         if op == "divw":
             sa, sb = _sx_int(a, 32), _sx_int(b, 32)
-            self._w(insn.rd, MASK64 if sb == 0 else _sext32(int(sa / sb)))
+            if sb == 0:
+                self._w(insn.rd, MASK64)
+            elif sa == -(1 << 31) and sb == -1:
+                self._w(insn.rd, _sext32(sa))
+            else:
+                self._w(insn.rd, _sext32(_sdiv_trunc(sa, sb)[0]))
             return None
         if op == "remw":
             sa, sb = _sx_int(a, 32), _sx_int(b, 32)
-            self._w(insn.rd, _sext32(sa if sb == 0 else sa - int(sa / sb) * sb))
+            if sb == 0:
+                self._w(insn.rd, _sext32(sa))
+            elif sa == -(1 << 31) and sb == -1:
+                self._w(insn.rd, 0)
+            else:
+                self._w(insn.rd, _sext32(_sdiv_trunc(sa, sb)[1]))
             return None
         raise ValueError(f"unsupported riscv64 op {op}")
 
@@ -400,6 +428,8 @@ class Riscv64SymbolicExecutor:
             neg = self.backend.negate(tok)
             self.branches.append((st.path, neg if t_flag else tok))
             self.branch_pcs.append(st.rip)
+            if hasattr(self, "branch_alt_pcs"):
+                self.branch_alt_pcs[len(self.branches) - 1] = fall if t_flag else taken
             st.path = st.path + (tok if t_flag else neg,)
             st.rip = taken if t_flag else fall
             return None
@@ -442,7 +472,14 @@ class Riscv64SymbolicExecutor:
             st.regs[10] = _c(got)
             return None
         if num == 64:
-            st.regs[10] = st.regs[12] if st.regs[12].op == "const" else _c(0)
+            fd, buf, count = st.regs[10], st.regs[11], st.regs[12]
+            if buf.op == "const" and count.op == "const" and count.args[0] > 0:
+                st.heap.check_access(buf.args[0], count.args[0], is_write=False)
+                hook = getattr(self, "_stdout_hook", None)
+                if hook is not None and fd.op == "const" and fd.args[0] in (1, 2):
+                    n = min(count.args[0], 4096)
+                    hook(st, [self._read_mem(st, buf.args[0] + i, 1) for i in range(n)])
+            st.regs[10] = count if count.op == "const" else _c(0)
             return None
         raise ValueError(f"unsupported riscv64 syscall {num:#x}")
 
@@ -530,7 +567,8 @@ class Riscv64SymbolicExecutor:
                     work.append(nxt)
         return {"found": False, "reason": "exhausted", "stats": self._stats(t0)}
 
-    def concolic_invert_seed(self, seed: bytes, max_inversions: int = 16) -> list[bytes]:
+    def concolic_invert_seed(self, seed: bytes, max_inversions: int = 16,
+                             seen_pcs: set[int] | None = None) -> list[bytes]:
         self.concolic = True
         self.input_size = max(self.input_size, len(seed))
         for i in range(self.input_size):
@@ -538,13 +576,20 @@ class Riscv64SymbolicExecutor:
         self.model = defaultdict(int, {f"in_{i}": b for i, b in enumerate(seed)})
         self.branches = []
         self.branch_pcs = []
+        self.branch_alt_pcs = {}
         st = self._initial_state()
         self.run_state(st, "reach", None)
+        indices = list(reversed(range(len(self.branches))))
+        if seen_pcs is not None:
+            frontier = [i for i in indices if i in self.branch_alt_pcs and self.branch_alt_pcs[i] not in seen_pcs]
+            rest = [i for i in indices if i not in frontier]
+            indices = frontier + rest
         generated: list[bytes] = []
         seen_data: set[bytes] = {seed}
-        for prefix, other in reversed(self.branches):
+        for idx in indices:
             if len(generated) >= max_inversions:
                 break
+            prefix, other = self.branches[idx]
             if self.backend.check(prefix + (other,)):
                 env = self.backend.model()
                 data = bytes(env.get(f"in_{i}", 0) & 0xFF for i in range(self.input_size))
@@ -649,7 +694,7 @@ class Riscv64SymbolicExecutor:
             if goal == "reach" and extra_addr is not None and pc == extra_addr:
                 return ("goal", {"kind": "reach", "target": _c(pc), "lit": None,
                                  "input_pos": st.input_pos})
-            if not self.image.is_executable(pc) or (pc & 3) != 0:
+            if not self.image.is_executable(pc) or (pc & 1) != 0:
                 return ("crash", {"pc": pc})
             if st.trace is not None:
                 st.trace.append(pc)
@@ -678,7 +723,7 @@ class Riscv64SymbolicExecutor:
     def _exec(self, st: _RvState, insn: riscv64.Rv64Insn, goal: str, extra_addr):
         op = insn.op
         r = st.regs
-        nxt = (insn.addr + 4) & MASK64
+        nxt = (insn.addr + insn.length) & MASK64
 
         if op == "nop":
             st.rip = nxt
@@ -772,13 +817,46 @@ class Riscv64SymbolicExecutor:
         if op == "or": self._w(st, insn.rd, bv.b_or(a, b)); st.rip = nxt; return None
         if op == "and": self._w(st, insn.rd, bv.b_and(a, b)); st.rip = nxt; return None
         if op == "mul": self._w(st, insn.rd, bv.b_mul(a, b)); st.rip = nxt; return None
+        if op == "mulh":
+            res = bv.b_extract(bv.b_mul(bv.b_sext(a, 128), bv.b_sext(b, 128)), 127, 64)
+            self._w(st, insn.rd, res); st.rip = nxt; return None
+        if op == "mulhu":
+            res = bv.b_extract(bv.b_mul(bv.b_zext(a, 128), bv.b_zext(b, 128)), 127, 64)
+            self._w(st, insn.rd, res); st.rip = nxt; return None
+        if op in ("div", "rem"):
+            na, nb = bv.b_extract(a, 63, 63), bv.b_extract(b, 63, 63)
+            aa = bv.b_ite(na, bv.b_sub(_c(0), a), a)
+            bb = bv.b_ite(nb, bv.b_sub(_c(0), b), b)
+            is_z = bv.b_eq(b, _c(0))
+            if op == "div":
+                uq = bv.b_udiv(aa, bb)
+                sq = bv.b_ite(bv.b_xor(na, nb), bv.b_sub(_c(0), uq), uq)
+                res = bv.b_ite(is_z, _c(MASK64), sq)
+            else:
+                ur = bv.b_urem(aa, bb)
+                sr = bv.b_ite(na, bv.b_sub(_c(0), ur), ur)
+                res = bv.b_ite(is_z, a, sr)
+            self._w(st, insn.rd, res); st.rip = nxt; return None
         if op == "divu": self._w(st, insn.rd, bv.b_udiv(a, b)); st.rip = nxt; return None
         if op == "remu": self._w(st, insn.rd, bv.b_urem(a, b)); st.rip = nxt; return None
-        if op in ("addw", "subw", "mulw", "divuw", "remuw", "sllw", "srlw", "sraw"):
+        if op in ("addw", "subw", "mulw", "divw", "remw", "divuw", "remuw", "sllw", "srlw", "sraw"):
             a32, b32 = bv.b_extract(a, 31, 0), bv.b_extract(b, 31, 0)
             if op == "addw": r32 = bv.b_add(a32, b32)
             elif op == "subw": r32 = bv.b_sub(a32, b32)
             elif op == "mulw": r32 = bv.b_mul(a32, b32)
+            elif op in ("divw", "remw"):
+                na, nb = bv.b_extract(a32, 31, 31), bv.b_extract(b32, 31, 31)
+                aa = bv.b_ite(na, bv.b_sub(_c(0, 32), a32), a32)
+                bb = bv.b_ite(nb, bv.b_sub(_c(0, 32), b32), b32)
+                is_z = bv.b_eq(b32, _c(0, 32))
+                if op == "divw":
+                    uq = bv.b_udiv(aa, bb)
+                    sq = bv.b_ite(bv.b_xor(na, nb), bv.b_sub(_c(0, 32), uq), uq)
+                    r32 = bv.b_ite(is_z, _c(0xFFFFFFFF, 32), sq)
+                else:
+                    ur = bv.b_urem(aa, bb)
+                    sr = bv.b_ite(na, bv.b_sub(_c(0, 32), ur), ur)
+                    r32 = bv.b_ite(is_z, a32, sr)
             elif op == "divuw": r32 = bv.b_udiv(a32, b32)
             elif op == "remuw": r32 = bv.b_urem(a32, b32)
             elif op == "sllw": r32 = bv.b_shl(a32, bv.b_and(b32, _c(0x1F, 32)))

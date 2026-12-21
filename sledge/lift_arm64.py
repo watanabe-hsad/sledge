@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from . import arm64
 from .ir import (BinOp, Branch, Call, Const, Expr, Extract, GetFlag, GetReg,
-                 ITE, Jump, Load, Nop, PutReg, Ret, SExt, SetFlag, Stmt,
-                 Store, Syscall, UnOp, ZExt)
+                 GetTmp, ITE, Jump, Load, Nop, PutReg, PutTmp, Ret, SExt,
+                 SetFlag, Stmt, Store, Syscall, UnOp, ZExt)
 
 
 class Arm64LiftError(Exception):
@@ -223,9 +223,13 @@ def lift_insn(insn: arm64.Arm64Insn) -> list[Stmt]:
         acc = _r(insn.ra, w)
         res = BinOp("sub" if op == "msub" else "add", acc, prod, w)
         return _w(insn.rd, res, w)
-    if op == "udiv":
-        res = BinOp("udiv", _r(insn.rn, w), _r(insn.rm, w), w)
-        return _w(insn.rd, res, w)
+    if op in ("udiv", "sdiv"):
+        a = _r(insn.rn, w)
+        b = _r(insn.rm, w)
+        is_zero = BinOp("eq", b, _c(0, w), 1)
+        q = BinOp("udiv" if op == "udiv" else "sdiv", a, b, w)
+        # ARM64 hardware: division by zero yields 0 (never all-ones)
+        return _w(insn.rd, ITE(is_zero, _c(0, w), q), w)
     if op in ("csel", "csinc", "csinv", "csneg"):
         c = _cond_expr(insn.cond)
         t = _r(insn.rn, w)
@@ -241,48 +245,55 @@ def lift_insn(insn: arm64.Arm64Insn) -> list[Stmt]:
         base = _r(insn.rn, 64, sp=True)
         if insn.mode == "reg":
             off = _extend(_r(insn.rm, 64), insn.extend, insn.shift, 64)
-            addr = BinOp("add", base, off, 64)
+            addr_expr: Expr = BinOp("add", base, off, 64)
         elif insn.mode == "post":
-            addr = base
+            addr_expr = base
         else:
-            addr = BinOp("add", base, _c(insn.imm, 64), 64) if insn.imm else base
-        stmts: list[Stmt] = []
+            addr_expr = BinOp("add", base, _c(insn.imm, 64), 64) if insn.imm else base
+        stmts: list[Stmt] = [PutTmp("arm_base", base), PutTmp("arm_addr", addr_expr)]
+        t_addr = GetTmp("arm_addr", 64)
+        t_base = GetTmp("arm_base", 64)
         mw = insn.mem_size * 8
         if op == "ldr":
-            raw: Expr = Load(addr, mw)
+            raw: Expr = Load(t_addr, mw)
             val = (SExt(raw, w) if insn.signed else ZExt(raw, w)) if mw < w else raw
             stmts.extend(_w(insn.rd, val, w))
         else:
             val = _r(insn.rd, w)
             if mw < w:
                 val = Extract(val, mw - 1, 0)
-            stmts.append(Store(addr, val))
+            stmts.append(Store(t_addr, val))
         if insn.mode in ("pre", "post"):
-            stmts.extend(_w(insn.rn, BinOp("add", base, _c(insn.imm, 64), 64), 64, sp=True))
+            stmts.extend(_w(insn.rn, BinOp("add", t_base, _c(insn.imm, 64), 64), 64, sp=True))
         return stmts
     if op in ("ldp", "stp"):
         base = _r(insn.rn, 64, sp=True)
-        addr = base if insn.mode == "post" else (
+        addr_expr = base if insn.mode == "post" else (
             BinOp("add", base, _c(insn.imm, 64), 64) if insn.imm else base
         )
         sz = insn.mem_size
         mw = sz * 8
-        addr2 = BinOp("add", addr, _c(sz, 64), 64)
-        stmts = []
+        stmts = [PutTmp("arm_base", base), PutTmp("arm_addr", addr_expr)]
+        t_base = GetTmp("arm_base", 64)
+        t_addr = GetTmp("arm_addr", 64)
+        addr2 = BinOp("add", t_addr, _c(sz, 64), 64)
         if op == "ldp":
-            v1: Expr = Load(addr, mw)
+            v1: Expr = Load(t_addr, mw)
             v2: Expr = Load(addr2, mw)
+            stmts.append(PutTmp("ldp_v1", v1))
+            stmts.append(PutTmp("ldp_v2", v2))
+            tv1, tv2 = GetTmp("ldp_v1", mw), GetTmp("ldp_v2", mw)
             if insn.signed:
-                stmts.extend(_w(insn.rd, SExt(v1, 64), 64))
-                stmts.extend(_w(insn.rt2, SExt(v2, 64), 64))
+                stmts.extend(_w(insn.rd, SExt(tv1, 64), 64))
+                stmts.extend(_w(insn.rt2, SExt(tv2, 64), 64))
             else:
-                stmts.extend(_w(insn.rd, v1, w))
-                stmts.extend(_w(insn.rt2, v2, w))
+                stmts.extend(_w(insn.rd, tv1, w))
+                stmts.extend(_w(insn.rt2, tv2, w))
         else:
-            stmts.append(Store(addr, _r(insn.rd, w)))
+            stmts.append(Store(t_addr, _r(insn.rd, w)))
             stmts.append(Store(addr2, _r(insn.rt2, w)))
         if insn.mode in ("pre", "post"):
-            stmts.extend(_w(insn.rn, BinOp("add", base, _c(insn.imm, 64), 64), 64, sp=True))
+            stmts.extend(_w(insn.rn, BinOp("add", t_base, _c(insn.imm, 64), 64), 64, sp=True))
         return stmts
     raise Arm64LiftError(f"cannot lift arm64 op {op}")
 

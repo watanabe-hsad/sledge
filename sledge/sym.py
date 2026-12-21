@@ -397,7 +397,15 @@ class SymbolicExecutor:
             st.regs[0] = _c(got)
             return None
         if num == write_nr:                       # write
+            fd = st.regs[7]
+            buf = st.regs[6]
             count = st.regs[2]
+            if buf.op == "const" and count.op == "const" and count.args[0] > 0:
+                st.heap.check_access(buf.args[0], count.args[0], is_write=False)
+                hook = getattr(self, "_stdout_hook", None)
+                if hook is not None and fd.op == "const" and fd.args[0] in (1, 2):
+                    n = min(count.args[0], 4096)
+                    hook(st, [self._read_mem(st, buf.args[0] + i, 1) for i in range(n)])
             st.regs[0] = count if count.op == "const" else _c(0)
             return None
         raise Unsupported(f"syscall {num:#x}")
@@ -505,11 +513,13 @@ class SymbolicExecutor:
                     work.append(nxt)
         return {"found": False, "reason": "exhausted", "stats": self._stats(t0)}
 
-    def concolic_invert_seed(self, seed: bytes, max_inversions: int = 16) -> list[bytes]:
+    def concolic_invert_seed(self, seed: bytes, max_inversions: int = 16,
+                             seen_pcs: set[int] | None = None) -> list[bytes]:
         """Trace ``seed`` symbolically and solve negated branch conditions.
 
-        Used by the hybrid fuzzer (:mod:`sledge.hybrid`) to break past magic
-        checks and narrow branch guards that stall random mutation.
+        When ``seen_pcs`` is provided, prioritizes Driller-style uncovered
+        frontier branches (whose alternate target PC has not yet been visited)
+        before falling back to already-seen branches.
         """
         self.concolic = True
         self.input_size = max(self.input_size, len(seed))
@@ -517,13 +527,20 @@ class SymbolicExecutor:
         self.model = defaultdict(int, {f"in_{i}": b for i, b in enumerate(seed)})
         self.branches = []
         self.branch_pcs = []
+        self.branch_alt_pcs = {}
         st = self._initial_state()
         self.run_state(st, "reach", None)
+        indices = list(reversed(range(len(self.branches))))
+        if seen_pcs is not None:
+            frontier = [i for i in indices if i in self.branch_alt_pcs and self.branch_alt_pcs[i] not in seen_pcs]
+            rest = [i for i in indices if i not in frontier]
+            indices = frontier + rest
         generated: list[bytes] = []
         seen_data: set[bytes] = {seed}
-        for prefix, other in reversed(self.branches):
+        for idx in indices:
             if len(generated) >= max_inversions:
                 break
+            prefix, other = self.branches[idx]
             if self.backend.check(prefix + (other,)):
                 env = self.backend.model()
                 data = bytes(env.get(f"in_{i}", 0) & 0xFF for i in range(self.input_size))
@@ -817,8 +834,11 @@ class SymbolicExecutor:
                 full = bv.b_mul(bv.b_sext(a, 2 * w), bv.b_sext(b, 2 * w))
                 lo = bv.b_extract(full, w - 1, 0)
                 hi = bv.b_extract(full, 2 * w - 1, w)
-                self.write_reg(st, x86.Reg(0, size), lo)
-                self.write_reg(st, x86.Reg(2, size), hi)
+                if size == 1:
+                    self.write_reg(st, x86.Reg(0, 2), full)
+                else:
+                    self.write_reg(st, x86.Reg(0, size), lo)
+                    self.write_reg(st, x86.Reg(2, size), hi)
                 overflow = bv.b_ne(bv.b_sext(lo, 2 * w), full)
                 flags = self._set_szp(lo)
                 flags.update({"cf": overflow, "of": overflow, "af": _b(False)})
@@ -850,8 +870,11 @@ class SymbolicExecutor:
             full = bv.b_mul(bv.b_zext(a, 2 * w), bv.b_zext(b, 2 * w))
             lo = bv.b_extract(full, w - 1, 0)
             hi = bv.b_extract(full, 2 * w - 1, w)
-            self.write_reg(st, x86.Reg(0, size), lo)
-            self.write_reg(st, x86.Reg(2, size), hi)
+            if size == 1:
+                self.write_reg(st, x86.Reg(0, 2), full)
+            else:
+                self.write_reg(st, x86.Reg(0, size), lo)
+                self.write_reg(st, x86.Reg(2, size), hi)
             ovf = bv.b_ne(hi, bv.const(0, w))
             st.flags["cf"] = ovf
             st.flags["of"] = ovf
@@ -860,9 +883,12 @@ class SymbolicExecutor:
         if op in ("div", "idiv"):
             size = insn.dst.size
             w = size * 8
-            hi = self.read_reg(st, x86.Reg(2, size))
-            lo = self.read_reg(st, x86.Reg(0, size))
-            dividend = bv.b_concat(hi, lo)
+            if size == 1:
+                dividend = self.read_reg(st, x86.Reg(0, 2))
+            else:
+                hi = self.read_reg(st, x86.Reg(2, size))
+                lo = self.read_reg(st, x86.Reg(0, size))
+                dividend = bv.b_concat(hi, lo)
             divisor_raw = self.read_op(st, insn.dst, insn)
             if op == "div":
                 divisor = bv.b_zext(divisor_raw, 2 * w)
@@ -882,8 +908,11 @@ class SymbolicExecutor:
                 sr = bv.b_ite(neg_a, bv.b_sub(bv.const(0, 2 * w), ur), ur)
                 q = bv.b_extract(sq, w - 1, 0)
                 r = bv.b_extract(sr, w - 1, 0)
-            self.write_reg(st, x86.Reg(0, size), q)
-            self.write_reg(st, x86.Reg(2, size), r)
+            if size == 1:
+                self.write_reg(st, x86.Reg(0, 2), bv.b_concat(r, q))
+            else:
+                self.write_reg(st, x86.Reg(0, size), q)
+                self.write_reg(st, x86.Reg(2, size), r)
             st.rip = nxt
             return None
         if op in ("shl", "shr", "sar", "rol", "ror"):
@@ -899,20 +928,30 @@ class SymbolicExecutor:
                     # Full symbolic barrel shift in bit-vector algebra
                     cw = bv.b_and(bv.b_zext(count, w) if count.w < w else bv.b_extract(count, w - 1, 0),
                                   bv.const(mask_c, w))
-                    if op == "shl":
-                        res = bv.b_shl(a, cw)
-                    elif op == "shr":
-                        res = bv.b_lshr(a, cw)
-                    elif op == "sar":
-                        res = bv.b_ashr(a, cw)
-                    elif op == "rol":
+                    if op in ("rol", "ror"):
                         rm = bv.b_and(cw, bv.const(w - 1, w))
-                        res = bv.b_or(bv.b_shl(a, rm), bv.b_lshr(a, bv.b_sub(bv.const(w, w), rm)))
+                        if op == "rol":
+                            res = bv.b_or(bv.b_shl(a, rm), bv.b_lshr(a, bv.b_sub(bv.const(w, w), rm)))
+                            cf = bv.b_extract(res, 0, 0)
+                            of = bv.b_xor(self._msb(res), cf)
+                        else:
+                            res = bv.b_or(bv.b_lshr(a, rm), bv.b_shl(a, bv.b_sub(bv.const(w, w), rm)))
+                            cf = self._msb(res)
+                            of = bv.b_xor(cf, bv.b_extract(res, w - 2, w - 2))
+                        is_z = bv.b_eq(cw, bv.const(0, w))
+                        st.flags["cf"] = bv.b_ite(is_z, st.flags["cf"], cf)
+                        st.flags["of"] = bv.b_ite(is_z, st.flags["of"], of)
                     else:
-                        rm = bv.b_and(cw, bv.const(w - 1, w))
-                        res = bv.b_or(bv.b_lshr(a, rm), bv.b_shl(a, bv.b_sub(bv.const(w, w), rm)))
-                    st.flags = self._set_szp(res)
-                    st.flags.update({"cf": _b(False), "of": _b(False), "af": _b(False)})
+                        if op == "shl":
+                            res = bv.b_shl(a, cw)
+                        elif op == "shr":
+                            res = bv.b_lshr(a, cw)
+                        else:
+                            res = bv.b_ashr(a, cw)
+                        is_z = bv.b_eq(cw, bv.const(0, w))
+                        new_f = self._set_szp(res)
+                        new_f.update({"cf": _b(False), "of": _b(False), "af": _b(False)})
+                        st.flags = {k: bv.b_ite(is_z, st.flags[k], new_f[k]) for k in new_f}
                     self.write_op(st, insn.dst, insn, res)
                     st.rip = nxt
                     return None
@@ -925,26 +964,33 @@ class SymbolicExecutor:
             if op == "rol":
                 r = c & (w - 1)
                 res = bv.b_or(bv.b_shl(a, _c(r, size)), bv.b_lshr(a, _c(w - r, size))) if r else a
+                cf = bv.b_extract(res, 0, 0)
+                st.flags["cf"] = cf
+                st.flags["of"] = bv.b_xor(self._msb(res), cf)
                 self.write_op(st, insn.dst, insn, res)
                 st.rip = nxt
                 return None
             if op == "ror":
                 r = c & (w - 1)
                 res = bv.b_or(bv.b_lshr(a, _c(r, size)), bv.b_shl(a, _c(w - r, size))) if r else a
+                cf = self._msb(res)
+                st.flags["cf"] = cf
+                st.flags["of"] = bv.b_xor(cf, bv.b_extract(res, w - 2, w - 2))
                 self.write_op(st, insn.dst, insn, res)
                 st.rip = nxt
                 return None
             if op == "shl":
                 res = bv.b_shl(a, _c(c, size))
-                cf = bv.b_extract(a, w - c, w - c)
+                cf = bv.b_extract(a, w - c, w - c) if c <= w else _b(False)
                 of = bv.b_xor(self._msb(res), cf)
             elif op == "shr":
                 res = bv.b_lshr(a, _c(c, size))
-                cf = bv.b_extract(a, c - 1, c - 1)
+                cf = bv.b_extract(a, c - 1, c - 1) if c <= w else _b(False)
                 of = self._msb(a)
             else:
                 res = bv.b_ashr(a, _c(c, size))
-                cf = bv.b_extract(a, c - 1, c - 1)
+                bi = min(c - 1, w - 1)
+                cf = bv.b_extract(a, bi, bi)
                 of = _b(False)
             flags = self._set_szp(res)
             flags.update({"cf": cf, "of": of, "af": _b(False)})
@@ -986,12 +1032,16 @@ class SymbolicExecutor:
                 neg = self.backend.negate(tok)
                 self.branches.append((st.path, neg if taken else tok))
                 self.branch_pcs.append(insn.addr)
+                if hasattr(self, "branch_alt_pcs"):
+                    self.branch_alt_pcs[len(self.branches) - 1] = nxt if taken else insn.target
                 st.path = st.path + (tok if taken else neg,)
                 st.rip = insn.target if taken else nxt
                 return None
             return ("fork", self.fork(st, cond, insn.target, nxt))
         if op == "ret":
             target = self.pop(st)
+            if insn.imm:
+                st.regs[4] = bv.b_add(st.regs[4], _c(insn.imm))
             if target.op == "const":
                 st.rip = target.args[0]
                 return None
@@ -1001,14 +1051,17 @@ class SymbolicExecutor:
             st.regs[5] = self.pop(st)
             st.rip = nxt
             return None
-        if op in ("cdqe", "cwde"):
-            low = bv.b_extract(st.regs[0], 31, 0) if op == "cdqe" else bv.b_extract(st.regs[0], 15, 0)
-            st.regs[0] = bv.b_sext(low, 64)
+        if op == "cdqe":
+            st.regs[0] = bv.b_sext(bv.b_extract(st.regs[0], 31, 0), 64)
+            st.rip = nxt
+            return None
+        if op == "cwde":
+            st.regs[0] = bv.b_zext(bv.b_sext(bv.b_extract(st.regs[0], 15, 0), 32), 64)
             st.rip = nxt
             return None
         if op in ("cqo", "cdq"):
             src = st.regs[0]
-            sign = self._msb(src)
+            sign = self._msb(src) if op == "cqo" else bv.b_extract(src, 31, 31)
             if op == "cqo":
                 st.regs[2] = bv.b_sext(sign, 64)
             else:
@@ -1035,6 +1088,32 @@ class SymbolicExecutor:
         if op == "setcc":
             cond = self.cond(insn.cond, st.flags)
             self.write_op(st, insn.dst, insn, bv.b_zext(cond, 8))
+            st.rip = nxt
+            return None
+        if op in ("bsf", "bsr"):
+            size = insn.dst.size
+            w = size * 8
+            src = self.read_op(st, insn.src, insn)
+            dst_old = self.read_op(st, insn.dst, insn)
+            st.flags["zf"] = bv.b_eq(src, bv.const(0, w))
+            res = dst_old
+            indices = range(w - 1, -1, -1) if op == "bsf" else range(w)
+            for bit_i in indices:
+                bit_set = bv.b_eq(bv.b_extract(src, bit_i, bit_i), bv.const(1, 1))
+                res = bv.b_ite(bit_set, bv.const(bit_i, w), res)
+            self.write_op(st, insn.dst, insn, res)
+            st.rip = nxt
+            return None
+        if op == "cmpxchg":
+            size = insn.dst.size
+            acc = self.read_reg(st, x86.Reg(0, size))
+            dst = self.read_op(st, insn.dst, insn)
+            src = self.read_op(st, insn.src, insn)
+            _, flags = self.alu("cmp", acc, dst, size, st.flags)
+            st.flags = flags
+            eq = flags["zf"]
+            self.write_op(st, insn.dst, insn, bv.b_ite(eq, src, dst))
+            self.write_reg(st, x86.Reg(0, size), bv.b_ite(eq, acc, dst))
             st.rip = nxt
             return None
         if op == "int3":

@@ -32,9 +32,11 @@ def vaddr_to_fileoff(image, vaddr: int) -> int:
 
 def _insn_length(image, addr: int) -> int:
     arch = getattr(image, "arch", "x86_64")
-    if arch in ("arm64", "riscv64"):
+    if arch == "arm64":
         return 4
     cpu = CPU(image)
+    if arch == "riscv64":
+        return riscv64.decode(cpu.mem, addr).length
     return x86.decode(cpu.mem, addr).length
 
 
@@ -46,9 +48,9 @@ def make_nop_bytes(arch: str, length: int) -> bytes:
             raise ValueError("ARM64 NOP length must be a multiple of 4")
         return b"\x1f\x20\x03\xd5" * (length // 4)     # nop
     if arch == "riscv64":
-        if length % 4 != 0:
-            raise ValueError("RISC-V 64 NOP length must be a multiple of 4")
-        return b"\x13\x00\x00\x00" * (length // 4)     # addi zero, zero, 0
+        if length % 2 != 0:
+            raise ValueError("RISC-V 64 NOP length must be a multiple of 2")
+        return (b"\x13\x00\x00\x00" * (length // 4)) + (b"\x01\x00" * ((length % 4) // 2))
     raise ValueError(f"unsupported arch {arch}")
 
 
@@ -150,10 +152,11 @@ def patch_binary(image, out_path: str, ops: list[dict],
         r_new = c_new.run()
         hit_new = _check_goal(c_new, r_new, verify_goal, verify_addr)
 
+        clean_patched = r_new.status not in ("crash", "bug")
         out["trigger_check"] = {
             "original_triggered": bool(hit_orig),
             "patched_triggered": bool(hit_new),
-            "verified_fixed": bool(hit_orig and not hit_new),
+            "verified_fixed": bool(hit_orig and not hit_new and clean_patched),
             "original_status": r_orig.status,
             "patched_status": r_new.status,
             "patched_exit_code": r_new.exit_code,

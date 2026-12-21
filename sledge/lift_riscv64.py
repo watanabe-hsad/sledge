@@ -8,9 +8,9 @@ decompilation, algebraic block summarization, and IR-vs-CPU verification.
 from __future__ import annotations
 
 from . import riscv64
-from .ir import (BinOp, Branch, Call, Const, Expr, Extract, GetReg, ITE, Jump,
-                 Load, Nop, PutReg, Ret, SExt, Stmt, Store, Syscall, Trap,
-                 UnOp, ZExt)
+from .ir import (BinOp, Branch, Call, Const, Expr, Extract, GetReg, GetTmp,
+                 ITE, Jump, Load, Nop, PutReg, PutTmp, Ret, SExt, Stmt, Store,
+                 Syscall, Trap, UnOp, ZExt)
 
 
 class Rv64LiftError(Exception):
@@ -32,7 +32,7 @@ def _w(idx: int, val: Expr) -> list[Stmt]:
 def lift_insn(insn: riscv64.Rv64Insn) -> list[Stmt]:
     """Lift one decoded :class:`riscv64.Rv64Insn` into Micro-IR statements."""
     op = insn.op
-    nxt = (insn.addr + 4) & 0xFFFFFFFFFFFFFFFF
+    nxt = (insn.addr + insn.length) & 0xFFFFFFFFFFFFFFFF
 
     if op == "nop":
         return [Nop()]
@@ -55,7 +55,10 @@ def lift_insn(insn: riscv64.Rv64Insn) -> list[Stmt]:
             return [Ret()]
         if insn.rd == 0:
             return [Jump(target)]
-        return _w(insn.rd, _c(nxt, 64)) + [Call(target, nxt)]
+        # Save target in tmp BEFORE writing rd so `jalr ra, ra, 0` works soundly!
+        return [PutTmp("jalr_tgt", target)] + _w(insn.rd, _c(nxt, 64)) + [
+            Call(GetTmp("jalr_tgt", 64), nxt)
+        ]
 
     if op in ("beq", "bne", "blt", "bge", "bltu", "bgeu"):
         a, b = _r(insn.rs1), _r(insn.rs2)
@@ -109,7 +112,7 @@ def lift_insn(insn: riscv64.Rv64Insn) -> list[Stmt]:
         return _w(insn.rd, SExt(BinOp(bop, a32, b32, 32), 64))
 
     if op in ("add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and",
-              "mul", "divu", "remu"):
+              "mul", "mulh", "mulhu", "div", "divu", "rem", "remu"):
         a, b = _r(insn.rs1), _r(insn.rs2)
         if op in ("sll", "srl", "sra"):
             sh = BinOp("and", b, _c(0x3F, 64), 64)
@@ -119,6 +122,14 @@ def lift_insn(insn: riscv64.Rv64Insn) -> list[Stmt]:
             res = ZExt(BinOp("slt", a, b, 1), 64)
         elif op == "sltu":
             res = ZExt(BinOp("ult", a, b, 1), 64)
+        elif op == "mulh":
+            res = Extract(BinOp("mul", SExt(a, 128), SExt(b, 128), 128), 127, 64)
+        elif op == "mulhu":
+            res = Extract(BinOp("mul", ZExt(a, 128), ZExt(b, 128), 128), 127, 64)
+        elif op == "div":
+            res = BinOp("sdiv", a, b, 64)
+        elif op == "rem":
+            res = BinOp("srem", a, b, 64)
         elif op == "divu":
             res = BinOp("udiv", a, b, 64)
         elif op == "remu":
@@ -127,13 +138,17 @@ def lift_insn(insn: riscv64.Rv64Insn) -> list[Stmt]:
             res = BinOp(op, a, b, 64)
         return _w(insn.rd, res)
 
-    if op in ("addw", "subw", "sllw", "srlw", "sraw", "mulw", "divuw", "remuw"):
+    if op in ("addw", "subw", "sllw", "srlw", "sraw", "mulw", "divw", "divuw", "remw", "remuw"):
         a32 = Extract(_r(insn.rs1), 31, 0)
         b32 = Extract(_r(insn.rs2), 31, 0)
         if op in ("sllw", "srlw", "sraw"):
             sh = BinOp("and", b32, _c(0x1F, 32), 32)
             bop = {"sllw": "shl", "srlw": "lshr", "sraw": "ashr"}[op]
             res32 = BinOp(bop, a32, sh, 32)
+        elif op == "divw":
+            res32 = BinOp("sdiv", a32, b32, 32)
+        elif op == "remw":
+            res32 = BinOp("srem", a32, b32, 32)
         elif op == "divuw":
             res32 = BinOp("udiv", a32, b32, 32)
         elif op == "remuw":
@@ -147,7 +162,7 @@ def lift_insn(insn: riscv64.Rv64Insn) -> list[Stmt]:
 
 
 def lift_block(mem, start: int, max_insns: int = 64) -> tuple[list[riscv64.Rv64Insn], list[Stmt]]:
-    """Decode and lift one RV64IM basic block starting at ``start``."""
+    """Decode and lift one RV64IM/C basic block starting at ``start``."""
     insns: list[riscv64.Rv64Insn] = []
     stmts: list[Stmt] = []
     pc = start
@@ -158,7 +173,7 @@ def lift_block(mem, start: int, max_insns: int = 64) -> tuple[list[riscv64.Rv64I
             break
         insns.append(insn)
         stmts.extend(lift_insn(insn))
-        pc += 4
+        pc += insn.length
         if insn.op in ("jal", "jalr", "beq", "bne", "blt", "bge", "bltu", "bgeu", "ecall", "ebreak"):
             break
     return insns, stmts

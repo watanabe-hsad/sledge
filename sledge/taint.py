@@ -50,20 +50,46 @@ def trace_taint(image, data: bytes, max_steps: int = 100_000) -> dict:
     tainted_cf: list[dict] = []
     tainted_addrs: list[dict] = []
 
-    # Wrap _addr to observe every tainted memory address without invoking SAT
-    orig_addr = ex._addr
+    # Wrap _addr and _read_mem to observe tainted addresses AND propagate
+    # lookup-table (index -> loaded byte) taint without invoking SAT.
+    last_tainted_addr: list[tuple[int, list[int]] | None] = [None]
+
     def _obs_addr(node: bv.BV, state=None) -> int:
         if node.op != "const":
+            resolved = bv.evaluate(node, ex.model) & 0xFFFFFFFFFFFFFFFF
             offs = _offsets_of(node)
             if offs:
                 tainted_addrs.append({
                     "pc": state.rip if state is not None else st.rip,
-                    "resolved": bv.evaluate(node, ex.model) & 0xFFFFFFFFFFFFFFFF,
+                    "resolved": resolved,
                     "offsets": offs,
                 })
-            return bv.evaluate(node, ex.model) & 0xFFFFFFFFFFFFFFFF
+                last_tainted_addr[0] = (resolved, offs)
+            return resolved
         return node.args[0]
     ex._addr = _obs_addr
+
+    orig_read_mem = ex._read_mem
+
+    def _taint_read_mem(state, addr: int, size: int) -> bv.BV:
+        val = orig_read_mem(state, addr, size)
+        rec = last_tainted_addr[0]
+        if rec is not None and rec[0] == addr:
+            last_tainted_addr[0] = None
+            addr_offs = rec[1]
+            cur_offs = set(_offsets_of(val))
+            missing = [o for o in addr_offs if o not in cur_offs]
+            if missing:
+                # Attach flat, value-preserving taint tag: under ex.model,
+                # cond == True so bv.evaluate(tagged, ex.model) == val exactly.
+                tag_expr = bv.var(f"in_{missing[0]}", 8)
+                for o in missing[1:]:
+                    tag_expr = bv.b_add(tag_expr, bv.var(f"in_{o}", 8))
+                ev = bv.evaluate(tag_expr, ex.model) & 0xFF
+                cond = bv.b_eq(tag_expr, bv.const(ev, 8))
+                val = bv.b_ite(cond, val, bv.b_not(val))
+        return val
+    ex._read_mem = _taint_read_mem
 
     status = "ok"
     steps = 0
@@ -111,7 +137,7 @@ def trace_taint(image, data: bytes, max_steps: int = 100_000) -> dict:
                     offs = _offsets_of(cond)
                     if offs:
                         tainted_branches.append({"pc": pc, "op": insn.op, "taken": taken, "offsets": offs})
-                st.rip = insn.target if taken else ((pc + 4) & 0xFFFFFFFFFFFFFFFF)
+                st.rip = insn.target if taken else ((pc + insn.length) & 0xFFFFFFFFFFFFFFFF)
                 steps += 1
                 continue
             if insn.op == "jalr":
@@ -123,7 +149,7 @@ def trace_taint(image, data: bytes, max_steps: int = 100_000) -> dict:
                     if offs:
                         tainted_cf.append({"pc": pc, "op": "jalr", "resolved": resolved, "offsets": offs})
                     if insn.rd != 0:
-                        st.regs[insn.rd] = bv.const((pc + 4) & 0xFFFFFFFFFFFFFFFF, 64)
+                        st.regs[insn.rd] = bv.const((pc + insn.length) & 0xFFFFFFFFFFFFFFFF, 64)
                     st.rip = resolved
                     steps += 1
                     continue
@@ -138,14 +164,24 @@ def trace_taint(image, data: bytes, max_steps: int = 100_000) -> dict:
                             "taken": bool(bv.evaluate(cond, ex.model)),
                             "offsets": offs,
                         })
-            elif insn.op in ("cbz", "cbnz", "tbz", "tbnz"):
+            elif insn.op in ("cbz", "cbnz"):
                 val = ex._r(st, insn.rd, insn.w)
                 if val.op != "const":
                     offs = _offsets_of(val)
                     if offs:
                         tainted_branches.append({
                             "pc": pc, "op": insn.op,
-                            "taken": (bv.evaluate(val, ex.model) == 0) == (insn.op in ("cbz", "tbz")),
+                            "taken": (bv.evaluate(val, ex.model) == 0) == (insn.op == "cbz"),
+                            "offsets": offs,
+                        })
+            elif insn.op in ("tbz", "tbnz"):
+                bit = bv.b_extract(ex._r(st, insn.rd, 64), insn.shift, insn.shift)
+                if bit.op != "const":
+                    offs = _offsets_of(bit)
+                    if offs:
+                        tainted_branches.append({
+                            "pc": pc, "op": insn.op,
+                            "taken": (bv.evaluate(bit, ex.model) == 0) == (insn.op == "tbz"),
                             "offsets": offs,
                         })
             elif insn.op in ("br", "blr", "ret"):
@@ -197,7 +233,7 @@ def trace_taint(image, data: bytes, max_steps: int = 100_000) -> dict:
                             "resolved": resolved, "offsets": offs,
                         })
                     if insn.op == "ret":
-                        st.regs[4] = bv.const((ex._addr(st.regs[4], st) + 8) & 0xFFFFFFFFFFFFFFFF, 64)
+                        st.regs[4] = bv.const((ex._addr(st.regs[4], st) + 8 + insn.imm) & 0xFFFFFFFFFFFFFFFF, 64)
                     elif insn.op == "call":
                         ex.push(st, bv.const((pc + insn.length) & 0xFFFFFFFFFFFFFFFF, 64))
                     st.rip = resolved

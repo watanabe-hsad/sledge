@@ -15,7 +15,7 @@ import shutil
 from .audit import audit_binary, checksec
 from .cpu import CPU
 from .decompile import decompile_function
-from .equiv import check_program_equiv
+from .equiv import check_function_equiv, check_program_equiv
 from .hybrid import CoverageFuzzer, HybridEngine
 from .ir import pretty as ir_pretty, summarize_block
 from .lift_arm64 import lift_block as lift_arm64_block
@@ -81,7 +81,7 @@ def native_command(image, path: str, timeout: int = 5):
         return ["docker", "run", "--rm", "--platform", "linux/amd64", "-i",
                 "--label", "sledge=1",
                 "-v", f"{directory}:/w:ro", "-w", "/w", "alpine:3.20",
-                "sh", "-c", f"timeout {timeout} ./{base}"]
+                "timeout", str(timeout), f"./{base}"]
     return None
 
 
@@ -258,8 +258,21 @@ def cmd_decompile(args) -> int:
 def cmd_equiv(args) -> int:
     img_a = load(args.binary_a)
     img_b = load(args.binary_b)
-    res = check_program_equiv(img_a, img_b, input_size=args.input_size,
-                              max_states=args.max_states, backend=args.backend)
+    if args.target_func:
+        if ":" in args.target_func:
+            fn_a, fn_b = args.target_func.split(":", 1)
+        else:
+            fn_a = fn_b = args.target_func
+        res = check_function_equiv(
+            img_a, fn_a, img_b, fn_b, nargs=args.nargs,
+            arg_width=args.width, max_states=args.max_states, backend=args.backend,
+        )
+    else:
+        res = check_program_equiv(
+            img_a, img_b, input_size=args.input_size,
+            max_states=args.max_states, backend=args.backend,
+            compare_stdout=args.compare_stdout,
+        )
     if args.json:
         out = dict(res)
         out.pop("witness", None)
@@ -273,10 +286,13 @@ def cmd_equiv(args) -> int:
               f"{st['miter_queries']} miter queries, backend={st['backend']}, {st['elapsed']}s")
         return 0
     print(f"[!] DIVERGENCE FOUND: {args.binary_a} ({res['arch_a']}) != {args.binary_b} ({res['arch_b']})")
-    print(f"    witness    : {res['witness_hex']}")
-    oa, ob = res["outcome_a"], res["outcome_b"]
-    print(f"    binary A   : status={oa['status']} exit={oa['exit_code']} cause={oa['cause']!r} out={oa['stdout']!r}")
-    print(f"    binary B   : status={ob['status']} exit={ob['exit_code']} cause={ob['cause']!r} out={ob['stdout']!r}")
+    if "witness_args" in res:
+        print(f"    witness    : args={res['witness_args']} ret_a={res['ret_a']} ret_b={res['ret_b']}")
+    else:
+        print(f"    witness    : {res['witness_hex']}")
+        oa, ob = res["outcome_a"], res["outcome_b"]
+        print(f"    binary A   : status={oa['status']} exit={oa['exit_code']} cause={oa['cause']!r} out={oa['stdout']!r}")
+        print(f"    binary B   : status={ob['status']} exit={ob['exit_code']} cause={ob['cause']!r} out={ob['stdout']!r}")
     print(f"    cost       : {st['paths_a']} x {st['paths_b']} paths, "
           f"{st['miter_queries']} miter queries, backend={st['backend']}, {st['elapsed']}s")
     return 1
@@ -643,6 +659,12 @@ def build_parser() -> argparse.ArgumentParser:
     eq_p.add_argument("--input-size", type=int, default=32)
     eq_p.add_argument("--max-states", type=int, default=2000)
     eq_p.add_argument("--backend", choices=("cdcl", "z3", "auto"), default="cdcl")
+    eq_p.add_argument("--compare-stdout", action="store_true",
+                      help="also require identical stdout output bytes in the formal Miter")
+    eq_p.add_argument("--func", dest="target_func",
+                      help="check function-level equivalence (SYM or SYM_A:SYM_B) instead of whole-program")
+    eq_p.add_argument("--nargs", type=int, default=1, help="number of symbolic arguments for --func")
+    eq_p.add_argument("--width", type=int, default=64, help="argument/return bit-width for --func")
     eq_p.add_argument("--json", action="store_true")
     eq_p.set_defaults(func=cmd_equiv)
 

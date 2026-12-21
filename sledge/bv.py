@@ -11,9 +11,11 @@ udiv  urem  ult  ule  slt  sle  eq  concat  extract  zext  sext  ite
 
 from __future__ import annotations
 
+import weakref
+
 
 class BV:
-    __slots__ = ("op", "args", "w", "hash")
+    __slots__ = ("op", "args", "w", "hash", "__weakref__")
 
     def __init__(self, op: str, args: tuple, w: int):
         self.op = op
@@ -34,7 +36,7 @@ class BV:
         return to_str(self)
 
 
-_pool: dict[tuple, BV] = {}
+_pool: weakref.WeakValueDictionary[tuple, BV] = weakref.WeakValueDictionary()
 
 
 def _mk(op: str, args: tuple, w: int) -> BV:
@@ -211,6 +213,7 @@ def b_mul(a: BV, b: BV) -> BV:
 
 
 def _shift(op: str, a: BV, b: BV) -> BV:
+    assert a.w == b.w, f"shift width mismatch: {a.w} vs {b.w}"
     if is_const(b):
         sh = cval(b)
         mask = (1 << a.w) - 1
@@ -221,7 +224,7 @@ def _shift(op: str, a: BV, b: BV) -> BV:
             if op == "lshr":
                 return const(0 if sh >= a.w else v >> sh, a.w)
             s = v - (1 << a.w) if v >> (a.w - 1) else v
-            return const((s >> sh) & mask, a.w)
+            return const((s >> min(sh, a.w - 1)) & mask, a.w)
         if sh == 0:
             return a
     if a.op == "const" and cval(a) == 0:
@@ -434,7 +437,7 @@ def _apply(n: BV, vals: list[int], env: dict) -> int:
     if op == "lshr":
         return 0 if vals[1] >= w else vals[0] >> vals[1]
     if op == "ashr":
-        return (_signed(vals[0], w) >> vals[1]) & mask
+        return (_signed(vals[0], w) >> min(vals[1], w - 1)) & mask
     if op == "udiv":
         return mask if vals[1] == 0 else vals[0] // vals[1]
     if op == "urem":

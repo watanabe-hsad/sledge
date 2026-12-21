@@ -76,6 +76,11 @@ def _apply_extend_int(val: int, ext: str, shift: int, w: int) -> int:
 
 
 # ================================================================ Arm64CPU
+def _sdiv_trunc(sa: int, sb: int) -> int:
+    q = abs(sa) // abs(sb)
+    return -q if (sa < 0) ^ (sb < 0) else q
+
+
 class Arm64CPU:
     """Bit-exact concrete AArch64 interpreter with edge-coverage & CMP feedback."""
 
@@ -394,7 +399,7 @@ class Arm64CPU:
             elif op == "udiv":
                 res = a // b
             else:
-                res = int(_sx_int(a, w) / _sx_int(b, w)) & mask
+                res = _sdiv_trunc(_sx_int(a, w), _sx_int(b, w)) & mask
             self._w(insn.rd, res, w)
             return None
         if op in ("lslv", "lsrv", "asrv", "rorv"):
@@ -698,6 +703,8 @@ class Arm64SymbolicExecutor:
             neg = self.backend.negate(tok)
             self.branches.append((st.path, neg if t_flag else tok))
             self.branch_pcs.append(st.rip)
+            if hasattr(self, "branch_alt_pcs"):
+                self.branch_alt_pcs[len(self.branches) - 1] = fall if t_flag else taken
             st.path = st.path + (tok if t_flag else neg,)
             st.rip = taken if t_flag else fall
             return None
@@ -747,7 +754,14 @@ class Arm64SymbolicExecutor:
             st.regs[0] = _c(got, 64)
             return None
         if num == write_nr:
-            st.regs[0] = st.regs[2] if st.regs[2].op == "const" else _c(0, 64)
+            fd, buf, count = st.regs[0], st.regs[1], st.regs[2]
+            if buf.op == "const" and count.op == "const" and count.args[0] > 0:
+                st.heap.check_access(buf.args[0], count.args[0], is_write=False)
+                hook = getattr(self, "_stdout_hook", None)
+                if hook is not None and fd.op == "const" and fd.args[0] in (1, 2):
+                    n = min(count.args[0], 4096)
+                    hook(st, [self._read_mem(st, buf.args[0] + i, 1) for i in range(n)])
+            st.regs[0] = count if count.op == "const" else _c(0, 64)
             return None
         raise ValueError(f"unsupported arm64 syscall {num:#x}")
 
@@ -835,7 +849,8 @@ class Arm64SymbolicExecutor:
                     work.append(nxt)
         return {"found": False, "reason": "exhausted", "stats": self._stats(t0)}
 
-    def concolic_invert_seed(self, seed: bytes, max_inversions: int = 16) -> list[bytes]:
+    def concolic_invert_seed(self, seed: bytes, max_inversions: int = 16,
+                             seen_pcs: set[int] | None = None) -> list[bytes]:
         self.concolic = True
         self.input_size = max(self.input_size, len(seed))
         for i in range(self.input_size):
@@ -843,13 +858,20 @@ class Arm64SymbolicExecutor:
         self.model = defaultdict(int, {f"in_{i}": b for i, b in enumerate(seed)})
         self.branches = []
         self.branch_pcs = []
+        self.branch_alt_pcs = {}
         st = self._initial_state()
         self.run_state(st, "reach", None)
+        indices = list(reversed(range(len(self.branches))))
+        if seen_pcs is not None:
+            frontier = [i for i in indices if i in self.branch_alt_pcs and self.branch_alt_pcs[i] not in seen_pcs]
+            rest = [i for i in indices if i not in frontier]
+            indices = frontier + rest
         generated: list[bytes] = []
         seen_data: set[bytes] = {seed}
-        for prefix, other in reversed(self.branches):
+        for idx in indices:
             if len(generated) >= max_inversions:
                 break
+            prefix, other = self.branches[idx]
             if self.backend.check(prefix + (other,)):
                 env = self.backend.model()
                 data = bytes(env.get(f"in_{i}", 0) & 0xFF for i in range(self.input_size))
@@ -1121,13 +1143,14 @@ class Arm64SymbolicExecutor:
             a = self._r(st, insn.rn, w)
             b = self._r(st, insn.rm, w)
             if op == "udiv":
-                res = bv.b_udiv(a, b)
+                raw_q = bv.b_udiv(a, b)
             else:
                 na, nb = self._msb(a), self._msb(b)
                 aa = bv.b_ite(na, bv.b_sub(_c(0, w), a), a)
                 bb = bv.b_ite(nb, bv.b_sub(_c(0, w), b), b)
                 uq = bv.b_udiv(aa, bb)
-                res = bv.b_ite(bv.b_xor(na, nb), bv.b_sub(_c(0, w), uq), uq)
+                raw_q = bv.b_ite(bv.b_xor(na, nb), bv.b_sub(_c(0, w), uq), uq)
+            res = bv.b_ite(bv.b_eq(b, _c(0, w)), _c(0, w), raw_q)
             self._w(st, insn.rd, res, w)
             st.rip = nxt
             return None

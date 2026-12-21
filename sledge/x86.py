@@ -170,6 +170,11 @@ class _Reader:
         self.p += 1
         return value
 
+    def r16(self) -> int:
+        value = int.from_bytes(self.mem.read(self.p, 2), "little")
+        self.p += 2
+        return value
+
     def r32(self) -> int:
         value = int.from_bytes(self.mem.read(self.p, 4), "little")
         self.p += 4
@@ -200,7 +205,8 @@ def decode(mem, addr: int) -> Insn:
             seg = b
             r.p += 1
         elif b == 0x67:
-            r.p += 1                      # address-size override: unsupported
+            r.p += 1
+            raise DecodeError(addr, r.raw(), "0x67 address-size override unsupported")
         elif b in (0xF0, 0xF2, 0xF3):
             rep = b
             r.p += 1
@@ -216,6 +222,17 @@ def decode(mem, addr: int) -> Insn:
     size = 8 if W else (2 if opsize == 2 else 4)
 
     opcode = r.rb()
+
+    def mkreg(idx: int, sz: int) -> Reg:
+        high8 = (sz == 1 and not rex and 4 <= idx <= 7)
+        return Reg(idx, sz, high8)
+
+    def r_imm(sz: int) -> int:
+        if sz == 1:
+            return r.rb()
+        if sz == 2:
+            return _sx(r.r16(), 16)
+        return _sx(r.r32(), 32)
 
     def finish(op, dst=None, src=None, src2=None, cond=None, target=None,
                imm=0, isize=None):
@@ -316,14 +333,14 @@ def decode(mem, addr: int) -> Insn:
         if kind in (0, 1):
             sz = 1 if kind == 0 else size
             _reg, rm = modrm(sz)
-            return finish(name, dst=rm, src=Reg(_reg, sz), isize=sz)
+            return finish(name, dst=rm, src=mkreg(_reg, sz), isize=sz)
         if kind in (2, 3):
             sz = 1 if kind == 2 else size
             _reg, rm = modrm(sz)
-            return finish(name, dst=Reg(_reg, sz), src=rm, isize=sz)
+            return finish(name, dst=mkreg(_reg, sz), src=rm, isize=sz)
         if kind == 4:
             return finish(name, dst=Reg(0, 1), src=Imm(r.rb(), 1), isize=1)
-        imm = _sx(r.r32(), 32)
+        imm = r_imm(size)
         return finish(name, dst=Reg(0, size), src=Imm(imm, size), isize=size)
 
     # ---------------------------------------------------------------- 50-5f
@@ -346,7 +363,7 @@ def decode(mem, addr: int) -> Insn:
         return finish("push", src=Imm(_sx(r.rb(), 8), 8), isize=8)
     if opcode in (0x69, 0x6B):
         _reg, rm = modrm(size)
-        imm = _sx(r.r32(), 32) if opcode == 0x69 else _sx(r.rb(), 8)
+        imm = r_imm(size) if opcode == 0x69 else _sx(r.rb(), 8)
         return finish("imul", dst=Reg(_reg, size), src=rm, src2=Imm(imm, size),
                       isize=size)
 
@@ -367,7 +384,7 @@ def decode(mem, addr: int) -> Insn:
             imm = r.rb()
             sz = 1
         elif opcode == 0x81:
-            imm = _sx(r.r32(), 32) if size == 8 else (r.r32() & ((1 << (size * 8)) - 1))
+            imm = r_imm(size)
             sz = size
         else:
             imm = _sx(r.rb(), 8)
@@ -377,21 +394,21 @@ def decode(mem, addr: int) -> Insn:
     if opcode in (0x84, 0x85):
         sz = 1 if opcode == 0x84 else size
         _reg, rm = modrm(sz)
-        return finish("test", dst=rm, src=Reg(_reg, sz), isize=sz)
+        return finish("test", dst=rm, src=mkreg(_reg, sz), isize=sz)
     if opcode in (0x86, 0x87):
         sz = 1 if opcode == 0x86 else size
         _reg, rm = modrm(sz)
-        return finish("xchg", dst=rm, src=Reg(_reg, sz), isize=sz)
+        return finish("xchg", dst=rm, src=mkreg(_reg, sz), isize=sz)
 
     # ---------------------------------------------------------------- 88-8d
     if opcode in (0x88, 0x89):
         sz = 1 if opcode == 0x88 else size
         _reg, rm = modrm(sz)
-        return finish("mov", dst=rm, src=Reg(_reg, sz), isize=sz)
+        return finish("mov", dst=rm, src=mkreg(_reg, sz), isize=sz)
     if opcode in (0x8A, 0x8B):
         sz = 1 if opcode == 0x8A else size
         _reg, rm = modrm(sz)
-        return finish("mov", dst=Reg(_reg, sz), src=rm, isize=sz)
+        return finish("mov", dst=mkreg(_reg, sz), src=rm, isize=sz)
     if opcode == 0x8D:
         _reg, rm = modrm(size)
         if not isinstance(rm, Mem):
@@ -424,16 +441,21 @@ def decode(mem, addr: int) -> Insn:
     # ---------------------------------------------------------------- a8/a9
     if opcode in (0xA8, 0xA9):
         sz = 1 if opcode == 0xA8 else size
-        imm = r.rb() if sz == 1 else _sx(r.r32(), 32)
+        imm = r_imm(sz)
         return finish("test", dst=Reg(0, sz), src=Imm(imm, sz), isize=sz)
 
     # ---------------------------------------------------------------- b0-bf
     if 0xB0 <= opcode <= 0xB7:
         idx = (opcode & 7) | (B << 3)
-        return finish("mov", dst=Reg(idx, 1), src=Imm(r.rb(), 1), isize=1)
+        return finish("mov", dst=mkreg(idx, 1), src=Imm(r.rb(), 1), isize=1)
     if 0xB8 <= opcode <= 0xBF:
         idx = (opcode & 7) | (B << 3)
-        imm = r.r64() if W else (r.r32() & ((1 << (size * 8)) - 1))
+        if W:
+            imm = r.r64()
+        elif size == 2:
+            imm = r.r16()
+        else:
+            imm = r.r32()
         return finish("mov", dst=Reg(idx, size), src=Imm(imm, size), isize=size)
 
     # ---------------------------------------------------------------- c0/c1/d0-d3
@@ -469,7 +491,7 @@ def decode(mem, addr: int) -> Insn:
         digit, rm = modrm(sz)
         if (digit & 7) != 0:
             raise DecodeError(addr, r.raw(), "unsupported C6/C7 group")
-        imm = r.rb() if sz == 1 else _sx(r.r32(), 32)
+        imm = r_imm(sz)
         return finish("mov", dst=rm, src=Imm(imm, sz), isize=sz)
     if opcode == 0xC9:
         return finish("leave", isize=8)
@@ -494,7 +516,7 @@ def decode(mem, addr: int) -> Insn:
         digit, rm = modrm(sz)
         digit &= 7
         if digit in (0, 1):
-            imm = r.rb() if sz == 1 else _sx(r.r32(), 32)
+            imm = r_imm(sz)
             return finish("test", dst=rm, src=Imm(imm, sz), isize=sz)
         name = {2: "not", 3: "neg", 4: "mul", 5: "imul", 6: "div", 7: "idiv"}.get(digit)
         if name is None:
@@ -534,10 +556,16 @@ def decode(mem, addr: int) -> Insn:
         if op2 == 0x1F:
             _reg, rm = modrm(size)
             return finish("nop", dst=rm, isize=size)
-        if op2 in (0x10, 0x28, 0x6F):     # movups / movaps / movdqu / movdqa load
+        if op2 in (0x10, 0x11):
+            if rep in (0xF2, 0xF3):       # movsd / movss (scalar FP, NOT 16B movups!)
+                raise DecodeError(addr, r.raw(), f"unsupported scalar FP {rep:02x} 0F {op2:02x}")
+            xreg, xrm = modrm_xmm()
+            return finish("vmov", dst=xreg if op2 == 0x10 else xrm,
+                          src=xrm if op2 == 0x10 else xreg, isize=16)
+        if op2 in (0x28, 0x6F):           # movaps / movdqu / movdqa load
             xreg, xrm = modrm_xmm()
             return finish("vmov", dst=xreg, src=xrm, isize=16)
-        if op2 in (0x11, 0x29, 0x7F):     # movups / movaps / movdqu / movdqa store
+        if op2 in (0x29, 0x7F):           # movaps / movdqu / movdqa store
             xreg, xrm = modrm_xmm()
             return finish("vmov", dst=xrm, src=xreg, isize=16)
         if op2 in (0x57, 0xEF):           # xorps / pxor
@@ -563,6 +591,15 @@ def decode(mem, addr: int) -> Insn:
         if op2 == 0xAF:
             _reg, rm = modrm(size)
             return finish("imul", dst=Reg(_reg, size), src=rm, isize=size)
+        if op2 in (0xB0, 0xB1):           # cmpxchg r/m, r
+            sz = 1 if op2 == 0xB0 else size
+            _reg, rm = modrm(sz)
+            return finish("cmpxchg", dst=rm, src=mkreg(_reg, sz), isize=sz)
+        if op2 in (0xBC, 0xBD):           # bsf / bsr (common in -O2)
+            if rep == 0xF3:
+                raise DecodeError(addr, r.raw(), f"unsupported tzcnt/lzcnt F3 0F {op2:02x}")
+            _reg, rm = modrm(size)
+            return finish("bsf" if op2 == 0xBC else "bsr", dst=Reg(_reg, size), src=rm, isize=size)
         if op2 == 0xBA:                   # bt r/m, imm8
             digit, rm = modrm(size)
             if (digit & 7) != 4:

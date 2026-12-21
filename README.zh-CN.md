@@ -9,7 +9,7 @@
 
 [English](README.md) | **中文**
 
-**面向真实 `x86-64`、`ARM64` 与 `RISC-V 64 (RV64IM)` 二进制的可审计符号/混合执行、Micro-IR 反编译器、三架构形式化等价证明、自动验证式二进制补丁与 11 工具 MCP Server —— 纯 Python 从零构建。**
+**面向真实 `x86-64`、`ARM64` 与 `RISC-V 64 (RV64IMC)` 二进制的可审计符号/混合执行、Micro-IR 反编译器、三架构形式化等价证明、自动验证式二进制补丁与 11 工具 MCP Server —— 纯 Python 从零构建。**
 
 Sledge 集成了零依赖的全栈二进制分析能力（双架构加载器与解码器、统一 Micro-IR 提升器、写时拷贝分页内存、Shadow Heap 内存安全检测器、覆盖率引导 Fuzzer、Delta Debugging 输入最小化器、交互式 HTML 报告生成器、MCP Server、Tseitin 位爆破器与 CDCL SAT 求解器），并强制每条结论都通过**独立硬件与具体回放 Oracle 交叉验证**。
 
@@ -17,18 +17,18 @@ Sledge 集成了零依赖的全栈二进制分析能力（双架构加载器与�
 
 ## 核心亮点
 
-- **三架构统一栈（`x86-64` + 原生 `ARM64` + `RISC-V 64 / RV64IM`）**：一套引擎透明加载、反汇编、提升 Micro-IR、反编译、污点追踪、修补并符号/混合执行三大主流 64 位架构，支持 **x86-64 == ARM64 == RISC-V 64 三向跨架构形式化等价证明**，并在 CI 接入 Apple Silicon 真机与 `gcc-riscv64` + `qemu-riscv64` 交叉验证。
-- **验证式二进制修补引擎（`sledge patch`）**：跨三架构原生生成 `nop`、`ret0`、`invert_branch` 或原始字节补丁，自动重放触发输入验证漏洞消除并可联动形式化等价校验。
-- **三引擎协同**：分叉式符号执行（`--engine sym`）、带完整路径约束的 Concolic 执行（`--engine concolic`），以及 Driller 风格的 **覆盖率引导 Fuzzing + 定向 Concolic 钻探混合引擎**（`--engine hybrid`）。
-- **覆盖真实二进制格式**：支持 64 位 Mach-O（`x86_64` 与 `arm64`）、静态 ELF64（`ET_EXEC`）以及 **PIE/动态链接 ELF64（`ET_DYN`）**（自动重定位与 `.dynsym`/`.rela.plt` GOT 桩拦截）。
-- **Shadow Heap 与 libc 语义模型**：内置 `malloc`/`calloc`/`realloc`/`free`、内存/字符串函数及 TLS `fs:0x28` 栈 Canary 模型，自动检出并验证 **堆越界读写（OOB）、释放后重用（UAF）、双重释放（Double Free）与栈 Canary 破坏**（`--goal bug`）。
-- **统一双架构 Micro-IR**：同时将 **x86-64 与 ARM64** 基本块提升为同一套正交位向量 IR，自动计算代数级寄存器转移方程与栈偏移（`sledge ir --summary`），并与双架构具体 CPU 做逐指令位精确差分证明。
-- **零求解器动态污点与有界符号内存**：毫秒级逐字节污点追踪（`sledge taint`，精准定位影响分支、地址与间接控制流的输入偏移），并支持在分叉模式下按需启用有界 ITE 符号数组读取（`--sym-mem`）。
-- **五重独立验证 Oracle**：`objdump` 指令边界对齐、真机硬件 CPU 差分（Apple Silicon / Rosetta / Linux）、具体解释器回放、**真实 `gcc -fPIE -pie` 动态二进制与真机 AddressSanitizer（ASan）交叉校验**，以及 **Micro-IR vs CPU 位精确等价差分**。
-- **可插拔求解器后端**：内置零依赖确定性 CDCL SAT 求解器（严格维护 `learnt[1]` 不变量的 2WL、1-UIP 冲突学习、LBD 子句回收、VSIDS、Luby 重启、增量 Assumptions），同时支持无缝切换 **Z3 SMT 后端**（`--backend auto|cdcl|z3`）。
-- **双架构代数反编译器（`sledge decompile`）**：从 x86-64 与 ARM64 机器码自动恢复函数 CFG，通过 Micro-IR 化简并输出带符号名、字符串字面量与折叠代数表达式的伪 C 代码。
-- **跨架构形式化等价证明与补丁验证（`sledge equiv`）**：基于位向量 Miter 公式**数学证明**两个二进制行为完全等价（甚至支持 **x86-64 vs ARM64 跨架构证明**！），或合成经过双方真机回放验证的差异/补丁反例输入。
-- **一键二进制安全审计（`sledge audit`）**：集成 `checksec`（`PIE`、`NX`、`Canary`、`CET`）、高危函数扫描，并自动拉起混合引擎完成内存安全与控制流劫持验证 + 最小化输出。
+- **三架构统一栈（`x86-64` + 原生 `ARM64` + `RISC-V 64 / RV64IMC`）**：一套引擎透明加载、反汇编、提升 Micro-IR、反编译、污点追踪、修补并符号/混合执行三大主流 64 位架构（完整支持默认 `riscv64-linux-gnu-gcc` 生成的 16 位 RVC 压缩指令），支持 **x86-64 == ARM64 == RISC-V 64 三向跨架构形式化等价证明**，并在 CI 接入 Apple Silicon 真机与 `gcc-riscv64`（RV64IM + RV64GC/RVC）+ `qemu-riscv64` 交叉验证。
+- **验证式二进制修补引擎（`sledge patch`）**：跨三架构原生生成 `nop`（含 RVC 2 字节 `c.nop`）、`ret0`、`invert_branch` 或原始字节补丁，自动重放触发输入验证漏洞消除（严格拒绝引发崩溃的坏补丁）并可联动形式化等价校验。
+- **三引擎协同**：分叉式符号执行（`--engine sym`）、带完整路径约束的 Concolic 执行（`--engine concolic`），以及 Driller 风格的 **覆盖率引导 Fuzzing + 未探索前沿优先 Concolic 钻探混合引擎**（`--engine hybrid`）。
+- **覆盖真实二进制格式**：支持 64 位 Mach-O（`x86_64` 与 `arm64`）、静态 ELF64（`ET_EXEC`）以及 **PIE/动态链接 ELF64（`ET_DYN`）**（解析 `PT_GNU_STACK` / `PT_GNU_RELRO`、三架构 `.rela` 重定位与 GOT 桩拦截）。
+- **Shadow Heap 与 libc 语义模型**：内置 `malloc`/`calloc`/`realloc`/`free`、`strcpy`/`strncpy`、带符号比较语义的 `strcmp`/`strncmp`/`memcmp`、带换行符约束的 `gets`/`fgets` 及 TLS `fs:0x28` 栈 Canary 模型，自动检出并验证 **堆越界读写（OOB）、释放后重用（UAF）、双重释放（Double Free）与栈 Canary 破坏**（`--goal bug`）。
+- **统一三架构 Micro-IR**：将 **x86-64、ARM64 与 RISC-V 64** 基本块统一提升为带 SSA 临时变量的正交位向量 IR，自动计算代数级寄存器转移方程与栈偏移（`sledge ir --summary`），并与三架构具体 CPU 做逐指令寄存器、标志位与内存全量位精确差分证明。
+- **零求解器动态污点与有界符号内存**：毫秒级逐字节污点追踪（`sledge taint`，精准定位影响分支、地址、查表 LUT 索引传播与间接控制流的输入偏移），并支持在分叉模式下按需启用有界 ITE 符号数组读取（`--sym-mem`）。
+- **五重独立验证 Oracle**：`objdump` 指令边界对齐、真机硬件 CPU 差分（Apple Silicon / Rosetta / Linux / QEMU RV64GC）、具体解释器回放、**真实 `gcc -fPIE -pie` 动态二进制与真机 AddressSanitizer（ASan）交叉校验**，以及 **Micro-IR vs CPU 位精确等价差分**。
+- **可插拔求解器后端**：内置零依赖确定性 CDCL SAT 求解器（严格维护 `learnt[1]` 不变量的 2WL、陈旧 Watch 清理、有界 VSIDS 堆、1-UIP 冲突学习、LBD 子句回收、Luby 重启、增量 Assumptions 与弱引用 BV 池），同时支持无缝切换 **Z3 SMT 后端**（`--backend auto|cdcl|z3`）。
+- **三架构代数反编译器（`sledge decompile`）**：从 x86-64、ARM64 与 RISC-V 64 机器码自动恢复函数 CFG，通过 Micro-IR 化简并输出带符号名、字符串字面量、有/无符号比较算子及完整终结前寄存器赋值的伪 C 代码。
+- **跨架构形式化等价证明与补丁验证（`sledge equiv`）**：基于位向量 Miter 公式**数学证明**整程序（含符号退出码与可选 `--compare-stdout`）或**函数级（`--func`）**行为等价（支持 **x86-64 vs ARM64 vs RV64**！），或合成经过双方回放验证的差异/补丁反例。
+- **一键二进制安全审计（`sledge audit`）**：集成 `checksec`（`PIE`、基于 `PT_GNU_STACK` 的 `NX`、`RELRO`、`Canary`、`CET`）、高危函数扫描，并自动拉起混合引擎完成内存安全与控制流劫持验证 + 最小化输出。
 - **输入最小化、可视化工作台与 MCP Server**：内置 Delta Debugging + 逐字节角色归因（`sledge minimize`）、离线单文件交互式 HTML 工作台（`sledge report`：CFG + 字节热力图 + 伪 C 反编译 + Micro-IR + Checksec + 动态污点 + Shadow Heap）以及零依赖 JSON-RPC 2.0 **MCP Server**（`sledge mcp`，11 个工具）。
 
 ---

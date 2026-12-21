@@ -167,10 +167,14 @@ def dispatch_concrete(cpu, name: str) -> str | None:
             if old is None or old.freed:
                 raise MemorySafetyBug("heap_uaf_read", rdi, "realloc on invalid/freed chunk")
             new_ptr = cpu.heap.malloc(rsi)
-            copy_n = min(old.size, rsi)
-            cpu.mem.write(new_ptr, cpu.mem.read(rdi, copy_n))
-            cpu.heap.free(rdi)
-            cpu.regs[0] = new_ptr
+            if new_ptr == 0:
+                cpu.regs[0] = 0
+            else:
+                copy_n = min(old.size, rsi)
+                if copy_n:
+                    cpu.mem.write(new_ptr, cpu.mem.read(rdi, copy_n))
+                cpu.heap.free(rdi)
+                cpu.regs[0] = new_ptr
     elif name == "free":
         cpu.heap.free(rdi)
         cpu.regs[0] = 0
@@ -315,9 +319,31 @@ def dispatch_symbolic(ex, st, name: str, goal: str, extra_addr):
         sz = ex._addr(rsi, st)
         total = (nmemb * sz) & MASK64
         ptr = st.heap.malloc(total)
-        for i in range(total):
-            st.mem[ptr + i] = bv.const(0, 8)
+        if ptr and total:
+            for i in range(total):
+                st.mem[ptr + i] = bv.const(0, 8)
         st.regs[0] = _c(ptr)
+    elif name == "realloc":
+        ptr = ex._addr(rdi, st)
+        sz = ex._addr(rsi, st)
+        if ptr == 0:
+            st.regs[0] = _c(st.heap.malloc(sz))
+        elif sz == 0:
+            st.heap.free(ptr)
+            st.regs[0] = _c(0)
+        else:
+            old = st.heap.chunks.get(ptr)
+            if old is None or old.freed:
+                raise MemorySafetyBug("heap_uaf_read", ptr, "realloc on invalid/freed chunk")
+            new_ptr = st.heap.malloc(sz)
+            if new_ptr == 0:
+                st.regs[0] = _c(0)
+            else:
+                copy_n = min(old.size, sz)
+                for i in range(copy_n):
+                    st.mem[new_ptr + i] = ex._read_mem(st, ptr + i, 1)
+                st.heap.free(ptr)
+                st.regs[0] = _c(new_ptr)
     elif name == "free":
         ptr = ex._addr(rdi, st)
         st.heap.free(ptr)
@@ -337,12 +363,20 @@ def dispatch_symbolic(ex, st, name: str, goal: str, extra_addr):
             st.input_pos += got
             st.regs[0] = _c(got)
     elif name == "write":
+        if rsi.op == "const" and rdx.op == "const" and rdx.args[0] > 0:
+            buf, cnt = rsi.args[0], rdx.args[0]
+            st.heap.check_access(buf, cnt, is_write=False)
+            hook = getattr(ex, "_stdout_hook", None)
+            if hook is not None and rdi.op == "const" and rdi.args[0] in (1, 2):
+                n = min(cnt, 4096)
+                hook(st, [ex._read_mem(st, buf + i, 1) for i in range(n)])
         st.regs[0] = rdx if rdx.op == "const" else _c(0)
     elif name == "gets":
         buf = ex._addr(rdi, st)
         remaining = max(0, ex.input_size - st.input_pos)
         for i in range(remaining):
             b = ex._fresh_input_byte(st.input_pos + i)
+            st.path = st.path + (ex.backend.encode(bv.b_ne(b, bv.const(0x0A, 8))),)
             _sym_write_byte(ex, st, buf + i, b)
         _sym_write_byte(ex, st, buf + remaining, bv.const(0, 8))
         st.input_pos += remaining
@@ -354,13 +388,25 @@ def dispatch_symbolic(ex, st, name: str, goal: str, extra_addr):
         got = min(n, remaining)
         for i in range(got):
             b = ex._fresh_input_byte(st.input_pos + i)
+            st.path = st.path + (ex.backend.encode(bv.b_ne(b, bv.const(0x0A, 8))),)
             _sym_write_byte(ex, st, buf + i, b)
         if n >= 0:
             _sym_write_byte(ex, st, buf + got, bv.const(0, 8))
         st.input_pos += got
         st.regs[0] = rdi
     elif name in ("puts", "printf"):
-        st.regs[0] = _c(0)
+        out_bvs: list[bv.BV] = []
+        if rdi.op == "const":
+            ptr = rdi.args[0]
+            for i in range(4096):
+                b = _sym_read_byte(ex, st, ptr + i)
+                if bv.is_const(b) and bv.cval(b) == 0:
+                    break
+                out_bvs.append(b)
+            hook = getattr(ex, "_stdout_hook", None)
+            if hook is not None:
+                hook(st, out_bvs + ([bv.const(0x0A, 8)] if name == "puts" else []))
+        st.regs[0] = _c(len(out_bvs) + (1 if name == "puts" else 0))
     elif name in ("memcpy", "memmove", "__memcpy_chk", "__memmove_chk"):
         dst = ex._addr(rdi, st)
         src = ex._addr(rsi, st)
@@ -396,41 +442,73 @@ def dispatch_symbolic(ex, st, name: str, goal: str, extra_addr):
                 break
             length += 1
         st.regs[0] = _c(length)
-    elif name == "strcmp":
-        a_ptr = ex._addr(rdi, st)
-        b_ptr = ex._addr(rsi, st)
-        diff = bv.const(0, 1)
+    elif name == "strcpy":
+        dst = ex._addr(rdi, st)
+        src = ex._addr(rsi, st)
         for i in range(256):
-            ba = _sym_read_byte(ex, st, a_ptr + i)
-            bb = _sym_read_byte(ex, st, b_ptr + i)
-            diff = bv.b_or(diff, bv.b_ne(ba, bb))
-            if (bv.is_const(ba) and bv.cval(ba) == 0) or (bv.is_const(bb) and bv.cval(bb) == 0):
+            b = _sym_read_byte(ex, st, src + i)
+            _sym_write_byte(ex, st, dst + i, b)
+            if bv.is_const(b) and bv.cval(b) == 0:
                 break
-        st.regs[0] = bv.b_zext(diff, 64)
-    elif name == "strncmp":
+        st.regs[0] = rdi
+    elif name == "strncpy":
+        dst = ex._addr(rdi, st)
+        src = ex._addr(rsi, st)
+        n = ex._addr(rdx, st)
+        if n > 0x4000:
+            raise ValueError(f"oversized strncpy ({n})")
+        ended = False
+        for i in range(n):
+            if not ended:
+                b = _sym_read_byte(ex, st, src + i)
+                if bv.is_const(b) and bv.cval(b) == 0:
+                    ended = True
+            else:
+                b = bv.const(0, 8)
+            _sym_write_byte(ex, st, dst + i, b)
+        st.regs[0] = rdi
+    elif name in ("strcmp", "strncmp"):
         a_ptr = ex._addr(rdi, st)
         b_ptr = ex._addr(rsi, st)
-        n = ex._addr(rdx, st)
-        diff = bv.const(0, 1)
-        for i in range(min(n, 256)):
+        limit = min(ex._addr(rdx, st), 256) if name == "strncmp" else 256
+        # Bound scan to live heap chunk sizes if comparing two symbolic buffers
+        def _chunk_rem(ptr: int) -> int | None:
+            if not st.heap.in_heap(ptr):
+                return None
+            for ch in st.heap.chunks.values():
+                if ch.base <= ptr < ch.base + ch.size and not ch.freed:
+                    return ch.base + ch.size - ptr
+            return None
+        rem_a, rem_b = _chunk_rem(a_ptr), _chunk_rem(b_ptr)
+        if rem_a is not None:
+            limit = min(limit, rem_a)
+        if rem_b is not None:
+            limit = min(limit, rem_b)
+        pairs: list[tuple[bv.BV, bv.BV]] = []
+        for i in range(limit):
             ba = _sym_read_byte(ex, st, a_ptr + i)
             bb = _sym_read_byte(ex, st, b_ptr + i)
-            diff = bv.b_or(diff, bv.b_ne(ba, bb))
+            pairs.append((ba, bb))
             if (bv.is_const(ba) and bv.cval(ba) == 0) or (bv.is_const(bb) and bv.cval(bb) == 0):
                 break
-        st.regs[0] = bv.b_zext(diff, 64)
+        res = _c(0)
+        for ba, bb in reversed(pairs):
+            # If ba == bb == 0, strings ended equally; otherwise continue with rest
+            eq_branch = bv.b_ite(bv.b_eq(ba, bv.const(0, 8)), _c(0), res)
+            res = bv.b_ite(bv.b_ult(ba, bb), _c(-1), bv.b_ite(bv.b_eq(ba, bb), eq_branch, _c(1)))
+        st.regs[0] = res
     elif name == "memcmp":
         a_ptr = ex._addr(rdi, st)
         b_ptr = ex._addr(rsi, st)
         n = ex._addr(rdx, st)
         if n > 0x1000:
             raise ValueError(f"oversized memcmp ({n})")
-        diff = bv.const(0, 1)
-        for i in range(n):
-            ba = _sym_read_byte(ex, st, a_ptr + i)
-            bb = _sym_read_byte(ex, st, b_ptr + i)
-            diff = bv.b_or(diff, bv.b_ne(ba, bb))
-        st.regs[0] = bv.b_zext(diff, 64)
+        pairs = [(_sym_read_byte(ex, st, a_ptr + i), _sym_read_byte(ex, st, b_ptr + i))
+                 for i in range(n)]
+        res = _c(0)
+        for ba, bb in reversed(pairs):
+            res = bv.b_ite(bv.b_ult(ba, bb), _c(-1), bv.b_ite(bv.b_eq(ba, bb), res, _c(1)))
+        st.regs[0] = res
     else:
         raise ValueError(f"unmodeled external symbol {name!r}")
 

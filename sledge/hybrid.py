@@ -37,7 +37,10 @@ def _check_goal(cpu: CPU, res, goal: str, extra_addr: int | None) -> bool:
         return extra_addr is not None and extra_addr in cpu.visited
     if goal == "hijack":
         if extra_addr is None:
-            return res.status == "crash"
+            cause = res.cause or ""
+            return res.status == "crash" and (
+                "pc outside" in cause or "unaligned pc" in cause
+            )
         return extra_addr in cpu.visited or (res.status == "crash" and res.pc == extra_addr)
     return False
 
@@ -52,6 +55,7 @@ class CoverageFuzzer:
         self.rng = random.Random(seed)
         self.max_steps = max_steps
         self.seen_edges: set[int] = set()
+        self.seen_pcs: set[int] = set()
         self.corpus: list[bytes] = []
         self.dictionary: list[bytes] = []
         self._dict_set: set[bytes] = set()
@@ -130,6 +134,7 @@ class CoverageFuzzer:
             self.crashes += 1
         elif res.status == "bug":
             self.bugs += 1
+        self.seen_pcs.update(cpu.visited)
         new_edges = cpu.edges - self.seen_edges
         if new_edges:
             self.seen_edges |= new_edges
@@ -279,7 +284,9 @@ class HybridEngine:
                     self.image, input_size=self.input_size,
                     max_steps=self.max_steps, backend=self.backend,
                 )
-                solved = ex.concolic_invert_seed(seed_data, max_inversions=max_inversions)
+                solved = ex.concolic_invert_seed(
+                    seed_data, max_inversions=max_inversions, seen_pcs=fuzzer.seen_pcs
+                )
                 concolic_seeds += len(solved)
                 for new_in in solved:
                     hit, gained, cpu, res = fuzzer.evaluate(new_in, goal, extra_addr)

@@ -19,6 +19,21 @@ def _clone_mem(src: Memory) -> Memory:
     return dst
 
 
+def _mem_equal(a: Memory, b: Memory) -> bool:
+    for pno in set(a.pages.keys()) | set(b.pages.keys()):
+        pa = a.pages.get(pno)
+        pb = b.pages.get(pno)
+        if pa is None:
+            if any(pb):
+                return False
+        elif pb is None:
+            if any(pa):
+                return False
+        elif pa != pb:
+            return False
+    return True
+
+
 def _x86_flags_dict(f: int) -> dict[str, int]:
     return {
         "cf": 1 if f & CF else 0,
@@ -72,6 +87,7 @@ class IRDifferentialOracleTest(unittest.TestCase):
 
             self.assertEqual(ir_regs, cpu.regs, f"x86 GPR mismatch at {insn!r}")
             self.assertEqual(ir_flags, _x86_flags_dict(cpu.flags), f"x86 flags mismatch at {insn!r}")
+            self.assertTrue(_mem_equal(ir_mem, cpu.mem), f"x86 memory mismatch at {insn!r}")
             if ir_out["next_pc"] is not None:
                 self.assertEqual(ir_out["next_pc"], cpu.rip, f"x86 PC mismatch at {insn!r}")
             checked += 1
@@ -106,6 +122,7 @@ class IRDifferentialOracleTest(unittest.TestCase):
 
             self.assertEqual(ir_regs, cpu.regs, f"arm64 GPR mismatch at {insn!r}")
             self.assertEqual(ir_flags, _arm64_flags_dict(cpu.flags), f"arm64 flags mismatch at {insn!r}")
+            self.assertTrue(_mem_equal(ir_mem, cpu.mem), f"arm64 memory mismatch at {insn!r}")
             if ir_out["next_pc"] is not None:
                 self.assertEqual(ir_out["next_pc"], cpu.rip, f"arm64 PC mismatch at {insn!r}")
             checked += 1

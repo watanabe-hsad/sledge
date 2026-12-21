@@ -65,8 +65,130 @@ class Rv64Insn:
         return f"{self.addr:#x}: {self.op:<8} {REGS[self.rd]}, {REGS[self.rs1]}, {REGS[self.rs2]}"
 
 
+def _decode_rvc(addr: int, half: int) -> Rv64Insn:
+    """Decode one 16-bit RISC-V Compressed (RVC / RV64C) instruction into canonical RV64IM."""
+    raw = half.to_bytes(2, "little")
+    quad = half & 0x3
+    f3 = (half >> 13) & 0x7
+    rd_p = 8 + ((half >> 2) & 0x7)
+    rs1_p = 8 + ((half >> 7) & 0x7)
+    rs2_p = rd_p
+
+    if quad == 0:
+        if f3 == 0:                                 # C.ADDI4SPN
+            nz = (((half >> 5) & 1) << 3) | (((half >> 6) & 1) << 2) | (((half >> 7) & 0xF) << 6) | (((half >> 11) & 3) << 4)
+            if nz == 0:
+                raise DecodeError(addr, raw, "illegal C.ADDI4SPN imm=0")
+            return Rv64Insn(addr, half, "addi", rd=rd_p, rs1=2, imm=nz, length=2)
+        if f3 == 2:                                 # C.LW
+            off = (((half >> 6) & 1) << 2) | (((half >> 10) & 7) << 3) | (((half >> 5) & 1) << 6)
+            return Rv64Insn(addr, half, "lw", rd=rd_p, rs1=rs1_p, imm=off, mem_size=4, signed=True, length=2)
+        if f3 == 3:                                 # C.LD (RV64C)
+            off = (((half >> 10) & 7) << 3) | (((half >> 5) & 3) << 6)
+            return Rv64Insn(addr, half, "ld", rd=rd_p, rs1=rs1_p, imm=off, mem_size=8, signed=True, length=2)
+        if f3 == 6:                                 # C.SW
+            off = (((half >> 6) & 1) << 2) | (((half >> 10) & 7) << 3) | (((half >> 5) & 1) << 6)
+            return Rv64Insn(addr, half, "sw", rs1=rs1_p, rs2=rs2_p, imm=off, mem_size=4, length=2)
+        if f3 == 7:                                 # C.SD (RV64C)
+            off = (((half >> 10) & 7) << 3) | (((half >> 5) & 3) << 6)
+            return Rv64Insn(addr, half, "sd", rs1=rs1_p, rs2=rs2_p, imm=off, mem_size=8, length=2)
+        raise DecodeError(addr, raw, f"unsupported RVC Q0 f3={f3}")
+
+    if quad == 1:
+        rd = (half >> 7) & 0x1F
+        imm6 = _sx((((half >> 12) & 1) << 5) | ((half >> 2) & 0x1F), 6)
+        if f3 == 0:                                 # C.NOP / C.ADDI
+            if rd == 0:
+                return Rv64Insn(addr, half, "nop", length=2)
+            return Rv64Insn(addr, half, "addi", rd=rd, rs1=rd, imm=imm6, length=2)
+        if f3 == 1:                                 # C.ADDIW (RV64C)
+            return Rv64Insn(addr, half, "addiw", rd=rd, rs1=rd, imm=imm6, word32=True, length=2)
+        if f3 == 2:                                 # C.LI
+            return Rv64Insn(addr, half, "addi", rd=rd, rs1=0, imm=imm6, length=2)
+        if f3 == 3:
+            if rd == 2:                             # C.ADDI16SP
+                im = ((((half >> 12) & 1) << 9) | (((half >> 3) & 3) << 7) |
+                      (((half >> 5) & 1) << 6) | (((half >> 2) & 1) << 5) | (((half >> 6) & 1) << 4))
+                return Rv64Insn(addr, half, "addi", rd=2, rs1=2, imm=_sx(im, 10), length=2)
+            im = ((((half >> 12) & 1) << 17) | (((half >> 2) & 0x1F) << 12))
+            return Rv64Insn(addr, half, "lui", rd=rd, imm=_sx(im, 18), length=2)
+        if f3 == 4:
+            sub = (half >> 10) & 3
+            shamt = (((half >> 12) & 1) << 5) | ((half >> 2) & 0x1F)
+            if sub == 0:                            # C.SRLI
+                return Rv64Insn(addr, half, "srli", rd=rs1_p, rs1=rs1_p, imm=shamt, length=2)
+            if sub == 1:                            # C.SRAI
+                return Rv64Insn(addr, half, "srai", rd=rs1_p, rs1=rs1_p, imm=shamt, length=2)
+            if sub == 2:                            # C.ANDI
+                return Rv64Insn(addr, half, "andi", rd=rs1_p, rs1=rs1_p, imm=imm6, length=2)
+            b12 = (half >> 12) & 1
+            f2 = (half >> 5) & 3
+            op_map = {
+                (0, 0): ("sub", False), (0, 1): ("xor", False),
+                (0, 2): ("or", False), (0, 3): ("and", False),
+                (1, 0): ("subw", True), (1, 1): ("addw", True),
+            }.get((b12, f2))
+            if op_map is None:
+                raise DecodeError(addr, raw, f"unsupported RVC ALU b12={b12} f2={f2}")
+            return Rv64Insn(addr, half, op_map[0], rd=rs1_p, rs1=rs1_p, rs2=rs2_p,
+                            word32=op_map[1], length=2)
+        if f3 == 5:                                 # C.J
+            j = ((((half >> 12) & 1) << 11) | (((half >> 8) & 1) << 10) |
+                 (((half >> 9) & 3) << 8) | (((half >> 6) & 1) << 7) |
+                 (((half >> 7) & 1) << 6) | (((half >> 2) & 1) << 5) |
+                 (((half >> 11) & 1) << 4) | (((half >> 3) & 7) << 1))
+            rel = _sx(j, 12)
+            return Rv64Insn(addr, half, "jal", rd=0, imm=rel,
+                            target=(addr + rel) & 0xFFFFFFFFFFFFFFFF, length=2)
+        if f3 in (6, 7):                            # C.BEQZ / C.BNEZ
+            b = ((((half >> 12) & 1) << 8) | (((half >> 5) & 3) << 6) |
+                 (((half >> 2) & 1) << 5) | (((half >> 10) & 3) << 3) |
+                 (((half >> 3) & 3) << 1))
+            rel = _sx(b, 9)
+            op = "beq" if f3 == 6 else "bne"
+            return Rv64Insn(addr, half, op, rs1=rs1_p, rs2=0, imm=rel,
+                            target=(addr + rel) & 0xFFFFFFFFFFFFFFFF, length=2)
+        raise DecodeError(addr, raw, f"unsupported RVC Q1 f3={f3}")
+
+    if quad == 2:
+        rd = (half >> 7) & 0x1F
+        rs2 = (half >> 2) & 0x1F
+        if f3 == 0:                                 # C.SLLI
+            shamt = (((half >> 12) & 1) << 5) | rs2
+            return Rv64Insn(addr, half, "slli", rd=rd, rs1=rd, imm=shamt, length=2)
+        if f3 == 2:                                 # C.LWSP
+            off = (((half >> 2) & 3) << 6) | (((half >> 12) & 1) << 5) | (((half >> 4) & 7) << 2)
+            return Rv64Insn(addr, half, "lw", rd=rd, rs1=2, imm=off, mem_size=4, signed=True, length=2)
+        if f3 == 3:                                 # C.LDSP
+            off = (((half >> 2) & 7) << 6) | (((half >> 12) & 1) << 5) | (((half >> 5) & 3) << 3)
+            return Rv64Insn(addr, half, "ld", rd=rd, rs1=2, imm=off, mem_size=8, signed=True, length=2)
+        if f3 == 4:
+            b12 = (half >> 12) & 1
+            if b12 == 0 and rs2 == 0:               # C.JR
+                return Rv64Insn(addr, half, "jalr", rd=0, rs1=rd, imm=0, length=2)
+            if b12 == 0 and rs2 != 0:               # C.MV
+                return Rv64Insn(addr, half, "add", rd=rd, rs1=0, rs2=rs2, length=2)
+            if b12 == 1 and rd == 0 and rs2 == 0:   # C.EBREAK
+                return Rv64Insn(addr, half, "ebreak", length=2)
+            if b12 == 1 and rs2 == 0:               # C.JALR
+                return Rv64Insn(addr, half, "jalr", rd=1, rs1=rd, imm=0, length=2)
+            return Rv64Insn(addr, half, "add", rd=rd, rs1=rd, rs2=rs2, length=2)  # C.ADD
+        if f3 == 6:                                 # C.SWSP
+            off = (((half >> 7) & 3) << 6) | (((half >> 9) & 0xF) << 2)
+            return Rv64Insn(addr, half, "sw", rs1=2, rs2=rs2, imm=off, mem_size=4, length=2)
+        if f3 == 7:                                 # C.SDSP
+            off = (((half >> 7) & 7) << 6) | (((half >> 10) & 7) << 3)
+            return Rv64Insn(addr, half, "sd", rs1=2, rs2=rs2, imm=off, mem_size=8, length=2)
+        raise DecodeError(addr, raw, f"unsupported RVC Q2 f3={f3}")
+
+    raise DecodeError(addr, raw, f"invalid RVC quadrant {quad}")
+
+
 def decode(mem, addr: int) -> Rv64Insn:
-    """Decode one 32-bit little-endian RV64IM instruction at ``addr``."""
+    """Decode one 16-bit RVC or 32-bit RV64IM little-endian instruction at ``addr``."""
+    low16 = int.from_bytes(mem.read(addr, 2), "little")
+    if (low16 & 0x3) != 0x3:
+        return _decode_rvc(addr, low16)
     raw = mem.read(addr, 4)
     word = int.from_bytes(raw, "little")
     opcode = word & 0x7F
@@ -136,12 +258,17 @@ def decode(mem, addr: int) -> Rv64Insn:
     # I-type: OP-IMM (64-bit)
     if opcode == 0x13:
         imm = _sx(word >> 20, 12)
+        top6 = (word >> 26) & 0x3F
         if funct3 == 1:
+            if top6 != 0:
+                raise DecodeError(addr, raw, f"unsupported OP-IMM shift/bitmanip top6={top6:#x}")
             shamt = (word >> 20) & 0x3F
             return Rv64Insn(addr, word, "slli", rd=rd, rs1=rs1, imm=shamt)
         if funct3 == 5:
+            if top6 not in (0x00, 0x10):
+                raise DecodeError(addr, raw, f"unsupported OP-IMM shift/bitmanip top6={top6:#x}")
             shamt = (word >> 20) & 0x3F
-            op = "srai" if (word >> 30) & 1 else "srli"
+            op = "srai" if top6 == 0x10 else "srli"
             return Rv64Insn(addr, word, op, rd=rd, rs1=rs1, imm=shamt)
         op = {0: "addi", 2: "slti", 3: "sltiu", 4: "xori", 6: "ori", 7: "andi"}[funct3]
         if op == "addi" and rd == 0 and rs1 == 0 and imm == 0:
@@ -154,9 +281,13 @@ def decode(mem, addr: int) -> Rv64Insn:
         if funct3 == 0:
             return Rv64Insn(addr, word, "addiw", rd=rd, rs1=rs1, imm=imm, word32=True)
         if funct3 == 1:
+            if funct7 != 0x00:
+                raise DecodeError(addr, raw, f"unsupported OP-IMM-32 funct7={funct7:#x}")
             return Rv64Insn(addr, word, "slliw", rd=rd, rs1=rs1, imm=rs2, word32=True)
         if funct3 == 5:
-            op = "sraiw" if (word >> 30) & 1 else "srliw"
+            if funct7 not in (0x00, 0x20):
+                raise DecodeError(addr, raw, f"unsupported OP-IMM-32 funct7={funct7:#x}")
+            op = "sraiw" if funct7 == 0x20 else "srliw"
             return Rv64Insn(addr, word, op, rd=rd, rs1=rs1, imm=rs2, word32=True)
         raise DecodeError(addr, raw, f"unsupported OP-IMM-32 funct3={funct3}")
 
@@ -214,7 +345,7 @@ def disasm(mem, start: int, stop: int) -> list[str]:
             out.append(f"{pc:#x}: <decode error: {exc.why}>")
             break
         out.append(repr(insn))
-        pc += 4
+        pc += insn.length
     return out
 
 

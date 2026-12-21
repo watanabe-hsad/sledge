@@ -59,20 +59,22 @@ jobs:
           python3 -m sledge equiv targets/bin/license targets/riscv64/bin/license_rv64 --input-size 8
           python3 -m sledge equiv targets/arm64/bin/license_arm64 targets/riscv64/bin/license_rv64 --input-size 8
           python3 -m sledge patch targets/bin/stack_smash --out /tmp/stack_smash.patched --ret0 copy --verify-goal hijack:win --trigger-hex 3f000000000000000000000000000000000000000000000000d002000001000000
-      - name: riscv64 gcc + qemu-riscv64 oracle
+      - name: riscv64 gcc + qemu-riscv64 oracle (RV64IM + default RV64GC with 16-bit RVC!)
         run: |
           sudo apt-get install -y -qq gcc-riscv64-linux-gnu qemu-user
           riscv64-linux-gnu-gcc -march=rv64im -mabi=lp64 -static -nostdlib -O0 -e _start targets/riscv64/license_rv64.c -o /tmp/license_rv64_gcc
+          riscv64-linux-gnu-gcc -static -nostdlib -O0 -e _start targets/riscv64/license_rv64.c -o /tmp/license_rv64_rvc
           python3 -c "
           import subprocess
           from sledge.loader import load
           from sledge.sym import SymbolicExecutor
-          img = load('/tmp/license_rv64_gcc')
-          res = SymbolicExecutor(img, input_size=8).explore('reach', img.symbol('win'))
-          assert res['found'] and res['verified'], res
-          hw = subprocess.run(['qemu-riscv64', '/tmp/license_rv64_gcc'], input=res['input'], capture_output=True, timeout=10)
-          assert hw.returncode == 0 and b'FLAG{rv64_cracked}' in hw.stdout, (hw.returncode, hw.stdout)
-          print('[+] RISC-V 64 gcc + qemu-riscv64 MATCH:', res['input'][:4].hex(), hw.stdout)
+          for bin_path in ('/tmp/license_rv64_gcc', '/tmp/license_rv64_rvc'):
+              img = load(bin_path)
+              res = SymbolicExecutor(img, input_size=8).explore('reach', img.symbol('win'))
+              assert res['found'] and res['verified'], (bin_path, res)
+              hw = subprocess.run(['qemu-riscv64', bin_path], input=res['input'], capture_output=True, timeout=10)
+              assert hw.returncode == 0 and b'FLAG{rv64_cracked}' in hw.stdout, (bin_path, hw.returncode, hw.stdout)
+              print('[+] RISC-V 64 gcc + qemu-riscv64 MATCH:', bin_path, res['input'][:4].hex(), hw.stdout)
           "
       - name: fourth oracle (6 real gcc PIE binaries vs ASan / Canary / glibc)
         run: python3 targets/linux/pie/verify_asan_oracle.py
@@ -98,6 +100,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: native ARM64 & core tests
-        run: python3 -m unittest tests.test_v4 tests.test_ctf_corpus tests.test_v3 tests.test_arm64 tests.test_ir_diff tests.test_taint_symmem tests.test_tools tests.test_sat_hard tests.test_ir tests.test_dynamic_heap tests.test_hybrid tests.test_bv tests.test_macho -v
+        run: python3 -m unittest tests.test_v5_hardening tests.test_v4 tests.test_ctf_corpus tests.test_v3 tests.test_arm64 tests.test_ir_diff tests.test_taint_symmem tests.test_tools tests.test_sat_hard tests.test_ir tests.test_dynamic_heap tests.test_hybrid tests.test_bv tests.test_macho -v
       - name: native Apple Silicon differential test
         run: python3 -m sledge diff targets/arm64/bin/license_arm64 --trials 30

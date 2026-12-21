@@ -41,6 +41,7 @@ class Solver:
         self.trail_lim: list[int] = []
         self.qhead = 0
         self.heap: list[tuple[float, int]] = []
+        self.in_heap: list[bool] = [False]
         self.ok = True
         self.model: list[int] | None = None
         self.var_inc = 1.0
@@ -71,6 +72,7 @@ class Solver:
         self.seen.append(0)
         self.watches.append([])
         self.watches.append([])
+        self.in_heap.append(True)
         heapq.heappush(self.heap, (0.0, v))
         return v
 
@@ -218,9 +220,7 @@ class Solver:
                     continue
                 if c[0] == fl:
                     c[0], c[1] = c[1], c[0]
-                if c[1] != fl:      # stale entry, keep it
-                    ws[j] = ci
-                    j += 1
+                if c[1] != fl:      # stale watch entry: prune it
                     continue
                 first = c[0]
                 vf = value[first if first > 0 else -first]
@@ -266,7 +266,9 @@ class Solver:
             self.phase[v] = lit > 0
             self.value[v] = 0
             self.reason[v] = None
-            heapq.heappush(heap, (-activity[v], v))
+            if not self.in_heap[v]:
+                self.in_heap[v] = True
+                heapq.heappush(heap, (-activity[v], v))
         del self.trail[lim:]
         del self.trail_lim[level:]
         self.qhead = lim
@@ -278,11 +280,19 @@ class Solver:
         if act > 1e100:
             for i in range(1, self.nvars + 1):
                 self.activity[i] *= 1e-100
+                self.in_heap[i] = True
             self.var_inc *= 1e-100
             self.heap = [(-self.activity[i], i) for i in range(1, self.nvars + 1)]
             heapq.heapify(self.heap)
             return
-        heapq.heappush(self.heap, (-act, v))
+        if self.value[v] == 0:
+            self.in_heap[v] = True
+            heapq.heappush(self.heap, (-act, v))
+            if len(self.heap) > max(64, 4 * self.nvars):
+                for i in range(1, self.nvars + 1):
+                    self.in_heap[i] = (self.value[i] == 0)
+                self.heap = [(-self.activity[i], i) for i in range(1, self.nvars + 1) if self.value[i] == 0]
+                heapq.heapify(self.heap)
 
     def analyze(self, confl: int) -> tuple[list[int], int]:
         """First-UIP conflict analysis: (learned clause, backjump level)."""
@@ -357,8 +367,10 @@ class Solver:
         heap = self.heap
         value = self.value
         phase = self.phase
+        in_heap = self.in_heap
         while heap:
             _, v = heapq.heappop(heap)
+            in_heap[v] = False
             if value[v] == 0:
                 return v if phase[v] else -v
         for v in range(1, self.nvars + 1):

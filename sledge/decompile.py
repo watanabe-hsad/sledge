@@ -70,9 +70,10 @@ def _fmt_val(node: bv.BV, image, mem, rev_sym: dict[int, str], arch: str) -> str
         e = _fmt_val(node.args[2], image, mem, rev_sym, arch)
         return f"({c} ? {t} : {e})"
     sym_map = {
-        "add": "+", "sub": "-", "mul": "*", "udiv": "/", "urem": "%",
-        "and": "&", "or": "|", "xor": "^", "shl": "<<", "lshr": ">>", "ashr": ">>",
-        "eq": "==", "ult": "<", "ule": "<=", "slt": "<", "sle": "<=",
+        "add": "+", "sub": "-", "mul": "*", "udiv": "/u", "urem": "%u",
+        "sdiv": "/s", "srem": "%s",
+        "and": "&", "or": "|", "xor": "^", "shl": "<<", "lshr": ">>u", "ashr": ">>s",
+        "eq": "==", "ult": "<u", "ule": "<=u", "slt": "<s", "sle": "<=s",
     }
     if op in sym_map and len(node.args) == 2:
         a = _fmt_val(node.args[0], image, mem, rev_sym, arch)
@@ -167,9 +168,10 @@ def _discover_blocks(image, mem, start: int, max_blocks: int = 32) -> dict[int, 
                 work.append(fall)
         elif arch == "riscv64":
             if last_insn.op == "jal":
-                if last_insn.target is not None:
-                    work.append(last_insn.target)
-                if last_insn.rd != 0:
+                if last_insn.rd == 0:
+                    if last_insn.target is not None:
+                        work.append(last_insn.target)
+                else:
                     work.append(fall)
             elif last_insn.op in ("beq", "bne", "blt", "bge", "bltu", "bgeu"):
                 if last_insn.target is not None:
@@ -239,8 +241,28 @@ def decompile_function(image, start: int | None = None, name: str | None = None,
                 strings_seen.append(rhs)
             lines.append(f"    {lhs} = {rhs};")
 
-        # Emit terminator-aware high-level statement
+        # Emit meaningful non-frame register assignments before the terminator
         last_stmt = stmts[-1] if stmts else None
+        skip_regs = set(frame_regs)
+        if isinstance(last_stmt, ir.Call):
+            skip_regs.update(arg_regs)
+        elif isinstance(last_stmt, ir.Syscall):
+            nr_reg_tmp = ("a7" if arch == "riscv64"
+                          else (("x16" if getattr(image, "abi", "macho") == "macho" else "x8")
+                                if arch == "arm64" else "rax"))
+            skip_regs.add(nr_reg_tmp)
+            skip_regs.update(arg_regs[:3])
+        elif isinstance(last_stmt, ir.Ret):
+            skip_regs.add(ret_reg)
+        for rname, expr in writes.items():
+            if rname in skip_regs:
+                continue
+            val_s = _fmt_val(expr, image, mem, rev_sym, arch)
+            if val_s.startswith('"') and val_s not in strings_seen:
+                strings_seen.append(val_s)
+            lines.append(f"    {rname} = {val_s};")
+
+        # Emit terminator-aware high-level statement
         if isinstance(last_stmt, ir.Call):
             callee = _resolve_call_target(last_stmt.target, writes, image, mem, rev_sym, arch)
             calls_seen.append(callee)
@@ -270,20 +292,23 @@ def decompile_function(image, start: int | None = None, name: str | None = None,
             b_xmm = [bv.var(f"xmm{i}", 128) for i in range(16)]
             b_flags = {k: bv.var(f"f_{k}", 1) for k in fnames}
             b_mem: dict[bv.BV, bv.BV] = {}
+            b_tmps: dict[str, bv.BV] = {}
             for st_item in stmts[:-1]:
-                if isinstance(st_item, ir.PutReg):
-                    v = ir._eval_bv(st_item.val, b_regs, b_xmm, b_flags, b_mem)
+                if isinstance(st_item, ir.PutTmp):
+                    b_tmps[st_item.name] = ir._eval_bv(st_item.val, b_regs, b_xmm, b_flags, b_mem, b_tmps)
+                elif isinstance(st_item, ir.PutReg):
+                    v = ir._eval_bv(st_item.val, b_regs, b_xmm, b_flags, b_mem, b_tmps)
                     if st_item.bank == "gpr":
                         b_regs[st_item.idx] = v
                     else:
                         b_xmm[st_item.idx] = v
                 elif isinstance(st_item, ir.SetFlag):
-                    b_flags[st_item.name] = ir._eval_bv(st_item.val, b_regs, b_xmm, b_flags, b_mem)
+                    b_flags[st_item.name] = ir._eval_bv(st_item.val, b_regs, b_xmm, b_flags, b_mem, b_tmps)
                 elif isinstance(st_item, ir.Store):
-                    b_mem[ir._eval_bv(st_item.addr, b_regs, b_xmm, b_flags, b_mem)] = (
-                        ir._eval_bv(st_item.val, b_regs, b_xmm, b_flags, b_mem)
+                    b_mem[ir._eval_bv(st_item.addr, b_regs, b_xmm, b_flags, b_mem, b_tmps)] = (
+                        ir._eval_bv(st_item.val, b_regs, b_xmm, b_flags, b_mem, b_tmps)
                     )
-            cond_bv = ir._eval_bv(last_stmt.cond, b_regs, b_xmm, b_flags, b_mem)
+            cond_bv = ir._eval_bv(last_stmt.cond, b_regs, b_xmm, b_flags, b_mem, b_tmps)
             cond_s = _fmt_val(cond_bv, image, mem, rev_sym, arch)
             if len(cond_s) > 120:
                 last_insn = insns[-1]
@@ -303,15 +328,6 @@ def decompile_function(image, start: int | None = None, name: str | None = None,
                 lines.append(f"    return {_fmt_val(writes[ret_reg], image, mem, rev_sym, arch)};")
             else:
                 lines.append("    return;")
-        else:
-            # Show non-frame register updates for fallthrough blocks
-            for rname, expr in writes.items():
-                if rname in frame_regs:
-                    continue
-                val_s = _fmt_val(expr, image, mem, rev_sym, arch)
-                if val_s.startswith('"') and val_s not in strings_seen:
-                    strings_seen.append(val_s)
-                lines.append(f"    {rname} = {val_s};")
 
     lines.append("}")
     code = "\n".join(lines)

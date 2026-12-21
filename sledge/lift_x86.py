@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from . import ir, x86
 from .ir import (BinOp, Branch, Call, Concat, Const, Expr, Extract, GetFlag,
-                 GetReg, ITE, Jump, Load, Nop, PutReg, RepMove, RepSet, Ret,
-                 SExt, SetFlag, Stmt, Store, Syscall, Trap, UnOp, ZExt)
+                 GetReg, GetTmp, ITE, Jump, Load, Nop, PutReg, PutTmp,
+                 RepMove, RepSet, Ret, SExt, SetFlag, Stmt, Store, Syscall,
+                 Trap, UnOp, ZExt)
 
 
 class LiftError(Exception):
@@ -155,9 +156,14 @@ def lift_insn(insn: x86.Insn) -> list[Stmt]:
         val = addr if w == 64 else Extract(addr, w - 1, 0)
         return [_write_op(insn.dst, insn, val)]
     if op == "xchg":
+        w = insn.dst.size * 8
         a = _read_op(insn.dst, insn)
         b = _read_op(insn.src, insn)
-        return [_write_op(insn.dst, insn, b), _write_op(insn.src, insn, a)]
+        return [
+            PutTmp("xchg_a", a), PutTmp("xchg_b", b),
+            _write_op(insn.dst, insn, GetTmp("xchg_b", w)),
+            _write_op(insn.src, insn, GetTmp("xchg_a", w)),
+        ]
     if op == "bswap":
         w = insn.dst.size * 8
         a = _read_op(insn.dst, insn)
@@ -171,27 +177,35 @@ def lift_insn(insn: x86.Insn) -> list[Stmt]:
         w = insn.dst.size * 8
         a = _read_op(insn.dst, insn)
         b = _read_op(insn.src, insn)
-        aa = ZExt(a, w + 1)
-        bb = ZExt(b, w + 1)
-        cin = ZExt(GetFlag("cf"), w + 1) if op in ("adc", "sbb") else _c(0, w + 1)
+        stmts: list[Stmt] = [PutTmp("alu_a", a), PutTmp("alu_b", b)]
+        ta, tb = GetTmp("alu_a", w), GetTmp("alu_b", w)
+        if op in ("adc", "sbb"):
+            stmts.append(PutTmp("alu_cin", GetFlag("cf")))
+            cin: Expr = ZExt(GetTmp("alu_cin", 1), w + 1)
+        else:
+            cin = _c(0, w + 1)
+        aa = ZExt(ta, w + 1)
+        bb = ZExt(tb, w + 1)
         if op in ("add", "adc"):
             ext = BinOp("add", BinOp("add", aa, bb, w + 1), cin, w + 1)
             res = Extract(ext, w - 1, 0)
             cf = Extract(ext, w, w)
             of = BinOp("and",
-                       UnOp("not", BinOp("xor", _msb(a), _msb(b), 1), 1),
-                       BinOp("xor", _msb(a), _msb(res), 1), 1)
+                       UnOp("not", BinOp("xor", _msb(ta), _msb(tb), 1), 1),
+                       BinOp("xor", _msb(ta), _msb(GetTmp("alu_r", w)), 1), 1)
         else:
             ext = BinOp("sub", BinOp("sub", aa, bb, w + 1), cin, w + 1)
             res = Extract(ext, w - 1, 0)
             cf = Extract(ext, w, w)
             of = BinOp("and",
-                       BinOp("xor", _msb(a), _msb(b), 1),
-                       BinOp("xor", _msb(a), _msb(res), 1), 1)
-        af = Extract(BinOp("xor", BinOp("xor", a, b, w), res, w), 4, 4)
-        stmts = _szp_stmts(res) + [SetFlag("cf", cf), SetFlag("of", of), SetFlag("af", af)]
+                       BinOp("xor", _msb(ta), _msb(tb), 1),
+                       BinOp("xor", _msb(ta), _msb(GetTmp("alu_r", w)), 1), 1)
+        stmts.append(PutTmp("alu_r", res))
+        tr = GetTmp("alu_r", w)
+        af = Extract(BinOp("xor", BinOp("xor", ta, tb, w), tr, w), 4, 4)
+        stmts.extend(_szp_stmts(tr) + [SetFlag("cf", cf), SetFlag("of", of), SetFlag("af", af)])
         if op != "cmp":
-            stmts.append(_write_op(insn.dst, insn, res))
+            stmts.append(_write_op(insn.dst, insn, tr))
         return stmts
     if op in ("and", "or", "xor", "test"):
         w = insn.dst.size * 8
@@ -263,15 +277,22 @@ def lift_insn(insn: x86.Insn) -> list[Stmt]:
             stmts = _szp_stmts(res) + stmts
         return stmts
     if op == "imul":
-        w = (insn.dst.size if insn.dst is not None else insn.size) * 8
+        sz = insn.dst.size if insn.dst is not None else insn.size
+        w = sz * 8
         if insn.src is None:
-            a = _read_reg(x86.Reg(0, insn.dst.size))
+            a = _read_reg(x86.Reg(0, sz))
             b = _read_op(insn.dst, insn)
             full = BinOp("mul", SExt(a, 2 * w), SExt(b, 2 * w), 2 * w)
-            lo = Extract(full, w - 1, 0)
-            hi = Extract(full, 2 * w - 1, w)
-            return [_write_reg(x86.Reg(0, insn.dst.size), lo),
-                    _write_reg(x86.Reg(2, insn.dst.size), hi)]
+            tfull = GetTmp("imul_full", 2 * w)
+            lo = Extract(tfull, w - 1, 0)
+            hi = Extract(tfull, 2 * w - 1, w)
+            ovf = UnOp("not", BinOp("eq", SExt(lo, 2 * w), tfull, 1), 1)
+            if sz == 1:
+                return [PutTmp("imul_full", full), _write_reg(x86.Reg(0, 2), tfull),
+                        SetFlag("cf", ovf), SetFlag("of", ovf)]
+            return [PutTmp("imul_full", full),
+                    _write_reg(x86.Reg(0, sz), lo), _write_reg(x86.Reg(2, sz), hi),
+                    SetFlag("cf", ovf), SetFlag("of", ovf)]
         if insn.src2 is not None:
             a = _read_op(insn.src, insn)
             b = _c(insn.src2.value, w)
@@ -291,21 +312,39 @@ def lift_insn(insn: x86.Insn) -> list[Stmt]:
         a = _read_reg(x86.Reg(0, sz))
         b = _read_op(insn.dst, insn)
         full = BinOp("mul", ZExt(a, 2 * w), ZExt(b, 2 * w), 2 * w)
-        lo = Extract(full, w - 1, 0)
-        hi = Extract(full, 2 * w - 1, w)
+        tfull = GetTmp("mul_full", 2 * w)
+        lo = Extract(tfull, w - 1, 0)
+        hi = Extract(tfull, 2 * w - 1, w)
         ovf = UnOp("not", BinOp("eq", hi, _c(0, w), 1), 1)
-        return [_write_reg(x86.Reg(0, sz), lo), _write_reg(x86.Reg(2, sz), hi),
+        if sz == 1:
+            return [PutTmp("mul_full", full), _write_reg(x86.Reg(0, 2), tfull),
+                    SetFlag("cf", ovf), SetFlag("of", ovf)]
+        return [PutTmp("mul_full", full),
+                _write_reg(x86.Reg(0, sz), lo), _write_reg(x86.Reg(2, sz), hi),
                 SetFlag("cf", ovf), SetFlag("of", ovf)]
-    if op == "div":
+    if op in ("div", "idiv"):
         sz = insn.dst.size
         w = sz * 8
-        hi = _read_reg(x86.Reg(2, sz))
-        lo = _read_reg(x86.Reg(0, sz))
-        dividend = Concat(hi, lo)
-        divisor = ZExt(_read_op(insn.dst, insn), 2 * w)
-        q = Extract(BinOp("udiv", dividend, divisor, 2 * w), w - 1, 0)
-        r = Extract(BinOp("urem", dividend, divisor, 2 * w), w - 1, 0)
-        return [_write_reg(x86.Reg(0, sz), q), _write_reg(x86.Reg(2, sz), r)]
+        if sz == 1:
+            dividend: Expr = _read_reg(x86.Reg(0, 2))
+        else:
+            dividend = Concat(_read_reg(x86.Reg(2, sz)), _read_reg(x86.Reg(0, sz)))
+        divisor_raw = _read_op(insn.dst, insn)
+        divisor = SExt(divisor_raw, 2 * w) if op == "idiv" else ZExt(divisor_raw, 2 * w)
+        q_op = "sdiv" if op == "idiv" else "udiv"
+        r_op = "srem" if op == "idiv" else "urem"
+        stmts = [
+            PutTmp("div_num", dividend),
+            PutTmp("div_den", divisor),
+            PutTmp("div_q", Extract(BinOp(q_op, GetTmp("div_num", 2 * w), GetTmp("div_den", 2 * w), 2 * w), w - 1, 0)),
+            PutTmp("div_r", Extract(BinOp(r_op, GetTmp("div_num", 2 * w), GetTmp("div_den", 2 * w), 2 * w), w - 1, 0)),
+        ]
+        if sz == 1:
+            stmts.append(_write_reg(x86.Reg(0, 2), Concat(GetTmp("div_r", 8), GetTmp("div_q", 8))))
+        else:
+            stmts.append(_write_reg(x86.Reg(0, sz), GetTmp("div_q", w)))
+            stmts.append(_write_reg(x86.Reg(2, sz), GetTmp("div_r", w)))
+        return stmts
     if op == "push":
         new_rsp = BinOp("sub", GetReg(4, 64), _c(8, 64), 64)
         val = _read_op(insn.src, insn)
@@ -314,13 +353,18 @@ def lift_insn(insn: x86.Insn) -> list[Stmt]:
         return [Store(new_rsp, val), PutReg(4, new_rsp)]
     if op == "pop":
         old_rsp = GetReg(4, 64)
-        val = Load(old_rsp, 64)
-        return [_write_op(insn.dst, insn, val),
-                PutReg(4, BinOp("add", old_rsp, _c(8, 64), 64))]
+        # x86 POP loads [rsp], increments rsp by 8, then writes dst (so `pop rsp` gets loaded value!)
+        return [
+            PutTmp("pop_val", Load(old_rsp, 64)),
+            PutReg(4, BinOp("add", old_rsp, _c(8, 64), 64)),
+            _write_op(insn.dst, insn, GetTmp("pop_val", 64)),
+        ]
     if op == "leave":
-        rbp = GetReg(5, 64)
-        return [PutReg(5, Load(rbp, 64)),
-                PutReg(4, BinOp("add", rbp, _c(8, 64), 64))]
+        return [
+            PutTmp("leave_rbp", GetReg(5, 64)),
+            PutReg(5, Load(GetTmp("leave_rbp", 64), 64)),
+            PutReg(4, BinOp("add", GetTmp("leave_rbp", 64), _c(8, 64), 64)),
+        ]
     if op == "call":
         target = _c(insn.target, 64) if insn.target is not None else _read_op(insn.src, insn)
         new_rsp = BinOp("sub", GetReg(4, 64), _c(8, 64), 64)
@@ -354,6 +398,45 @@ def lift_insn(insn: x86.Insn) -> list[Stmt]:
         return [_write_op(insn.dst, insn, ITE(cond, src, dst))]
     if op == "setcc":
         return [_write_op(insn.dst, insn, ZExt(_cond_expr(insn.cond), 8))]
+    if op in ("bsf", "bsr"):
+        w = insn.dst.size * 8
+        src = _read_op(insn.src, insn)
+        dst_old = _read_op(insn.dst, insn)
+        res: Expr = dst_old
+        indices = range(w - 1, -1, -1) if op == "bsf" else range(w)
+        for bit_i in indices:
+            res = ITE(Cmp("eq", Extract(src, bit_i, bit_i), _c(1, 1)), _c(bit_i, w), res)
+        return [
+            PutTmp("bs_src", src),
+            PutFlag("zf", Cmp("eq", GetTmp("bs_src", w), _c(0, w))),
+            _write_op(insn.dst, insn, res),
+        ]
+    if op == "cmpxchg":
+        sz = insn.dst.size
+        w = sz * 8
+        acc = _read_reg(x86.Reg(0, sz))
+        dst = _read_op(insn.dst, insn)
+        src = _read_op(insn.src, insn)
+        t_acc = GetTmp("cx_acc", w)
+        t_dst = GetTmp("cx_dst", w)
+        t_src = GetTmp("cx_src", w)
+        t_res = GetTmp("cx_res", w)
+        eq = Cmp("eq", t_acc, t_dst)
+        stmts = [
+            PutTmp("cx_acc", acc),
+            PutTmp("cx_dst", dst),
+            PutTmp("cx_src", src),
+            PutTmp("cx_res", BinOp("sub", t_acc, t_dst, w)),
+        ]
+        stmts.extend(_szp_stmts(t_res))
+        stmts.append(PutFlag("cf", Cmp("ult", t_acc, t_dst)))
+        stmts.append(PutFlag("of", BinOp("and", BinOp("xor", _msb(t_acc), _msb(t_dst), 1),
+                                         BinOp("xor", _msb(t_acc), _msb(t_res), 1), 1)))
+        stmts.append(PutFlag("af", Cmp("ne", BinOp("and", BinOp("xor", BinOp("xor", t_acc, t_dst, w), t_res, w),
+                                                   _c(0x10, w), w), _c(0, w))))
+        stmts.append(_write_op(insn.dst, insn, ITE(eq, t_src, t_dst)))
+        stmts.append(_write_reg(x86.Reg(0, sz), ITE(eq, t_acc, t_dst)))
+        return stmts
     if op in ("movsb", "rep_movsb"):
         return [RepMove(repeat=(op == "rep_movsb"))]
     if op in ("stosb", "rep_stosb"):
